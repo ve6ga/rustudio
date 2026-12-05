@@ -7669,6 +7669,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     inst: this,
                     kind: RemoteKind::ToolEvent(ev),
                     args: Vec::new(),
+                    target: None,
                 });
             }
             none()

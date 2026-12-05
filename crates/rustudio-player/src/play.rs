@@ -404,6 +404,16 @@ impl ServerPhase {
     }
 }
 
+/// An additional simulated client in multi-client Play (`--clients N`, 2..=N).
+/// Each extra client owns an isolated Luau VM, DataModel, and Server↔Client RepMap.
+pub(crate) struct ExtraClient {
+    pub index: usize,
+    pub player: Ref,
+    pub side: SideState,
+    pub doc: Document,
+    pub map: RepMap,
+}
+
 pub struct PlaySession {
     pub mode: RunMode,
     /// Place content loads only Roblox content while this session lives
@@ -414,6 +424,7 @@ pub struct PlaySession {
     saved_sel: Vec<Ref>,
     server: Option<SideState>,
     client: Option<SideState>,
+    pub(crate) extra_clients: Vec<ExtraClient>,
     pub(super) presentation: Option<crate::play_worker::PlayView>,
     /// The DataModel not shown in the editor right now.
     other_doc: Option<Document>,
@@ -518,6 +529,7 @@ impl PlaySession {
             saved_sel,
             server: None,
             client: None,
+            extra_clients: Vec::new(),
             presentation: None,
             other_doc: None,
             showing: Side::Server,
@@ -873,6 +885,33 @@ impl Game {
         Some(result)
     }
 
+    pub(crate) fn with_extra_client<R>(
+        &mut self,
+        idx: usize,
+        f: impl FnOnce(&Runtime, Option<&Document>, &mut RepMap) -> R,
+    ) -> Option<R> {
+        let s = self.play.as_mut()?;
+        let ec = s.extra_clients.get_mut(idx)?;
+        let client_num = ec.index;
+        let mut w = ec.side.world.take()?;
+        w.doc = Some(std::mem::replace(&mut ec.doc, Document::placeholder()));
+        ec.side.runtime.enter(w);
+        let r = f(&ec.side.runtime, Some(&self.doc), &mut ec.map);
+        let mut w = ec.side.runtime.leave();
+        ec.doc = w.doc.take().expect("extra client document returned");
+        let output = std::mem::take(&mut w.output);
+        ec.side.world = Some(w);
+        let in_session = self.play.is_some();
+        for (level, text) in output {
+            if in_session {
+                self.push_log(level, format!("[Client {client_num}] {text}"));
+            } else {
+                self.push_log(level, text);
+            }
+        }
+        Some(r)
+    }
+
     fn server_world(&mut self) -> Option<&mut World> {
         self.play.as_mut()?.server.as_mut()?.world.as_mut()
     }
@@ -1173,11 +1212,50 @@ impl Game {
             // unbudgeted in one frame (a multi-second Play freeze).
             w.realtime = self.fixed_dt.is_none();
         }
+        let mut extra_clients = Vec::new();
+        let client_count = if two {
+            rustudio_core::rustudio_settings::clients().max(1)
+        } else {
+            1
+        };
+        if two && client_count > 1 {
+            for k in 2..=client_count {
+                match new_side(mode, Side::Client, true, signal_mode) {
+                    Ok(mut side) => {
+                        let (doc, mut map) = replicate::initial_client(
+                            &self.doc,
+                            format!("{} ({label}: Client {k})", self.doc.title),
+                        );
+                        if one_way_lag > 0.0 {
+                            map.set_one_way_lag(one_way_lag);
+                        }
+                        if let Some(w) = side.world.as_mut() {
+                            w.groups = groups.clone();
+                            w.avatar = self.account.avatar().cloned();
+                            w.network_ping = one_way_lag;
+                            w.realtime = self.fixed_dt.is_none();
+                        }
+                        extra_clients.push(ExtraClient {
+                            index: k,
+                            player: Ref::none(),
+                            side,
+                            doc,
+                            map,
+                        });
+                    }
+                    Err(e) => {
+                        self.error(format!("Could not start client {k} runtime: {e}"));
+                        return;
+                    }
+                }
+            }
+        }
         physics.groups = groups;
         self.play = Some(PlaySession {
             _scripts_running: Some(scripts_running),
             server: Some(server),
             client,
+            extra_clients,
             other_doc: client_doc,
             map,
             physics: PlayPhysics(Some(Box::new(physics))),
@@ -1223,6 +1301,10 @@ impl Game {
         self.with_side(Side::Server, bind);
         if two {
             self.with_side(Side::Client, bind);
+            let n_extra = self.play.as_ref().map(|s| s.extra_clients.len()).unwrap_or(0);
+            for i in 0..n_extra {
+                self.with_extra_client(i, bind);
+            }
         }
         rustudio_core::load_trace::mark("play: globals bound");
         // Studio loads every plugin again in the Play server and client
@@ -1230,6 +1312,10 @@ impl Game {
         self.with_side(Side::Server, |rt, _, _| host.load_plugins(rt));
         if two {
             self.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
+            let n_extra = self.play.as_ref().map(|s| s.extra_clients.len()).unwrap_or(0);
+            for i in 0..n_extra {
+                self.with_extra_client(i, |rt, _, _| host.load_plugins(rt));
+            }
         }
         self.with_side(Side::Server, |rt, _, _| rt.warm_queries());
         rustudio_core::load_trace::mark("play: server queries warmed");
@@ -1282,6 +1368,7 @@ impl Game {
         self.server_front();
         {
             self.create_player();
+            let extra_players = self.create_extra_players();
             if self.play.as_ref().is_some_and(|s| s.map.streaming()) {
                 let (position, _, _) = self.character_spawn_point();
                 if let Some(s) = &mut self.play {
@@ -1296,21 +1383,31 @@ impl Game {
             // Tool scripts run from the player's Backpack, and legacy
             // Scripts from its PlayerGui too (Place B Newer's StarterGui
             // "version" label: Studio shows "server version: 0").
-            let backpack: Vec<Ref> = ["Backpack", "PlayerGui"]
-                .iter()
-                .filter_map(|c| self.doc.find_child(player, c))
-                .flat_map(|f| self.server_scripts(Some(f)))
-                .collect();
-            // Establish the client's Player and its containers in the join
+            let mut all_players = vec![player];
+            all_players.extend(extra_players.iter().copied());
+            let mut backpack: Vec<Ref> = Vec::new();
+            for &plr in &all_players {
+                for c in ["Backpack", "PlayerGui"] {
+                    if let Some(f) = self.doc.find_child(plr, c) {
+                        backpack.extend(self.server_scripts(Some(f)));
+                    }
+                }
+            }
+            // Establish the clients' Players and containers in the join
             // snapshot. Server PlayerAdded writes arrive through the next
-            // replication phase, after the client starts PlayerScripts.
+            // replication phase, after each client starts PlayerScripts.
             self.replicate_now();
             let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
-            let joined = self.doc.dom.descendants_of(player).map(|i| i.referent()).collect();
+            let joined_batches: Vec<(Ref, Vec<Ref>)> = all_players
+                .iter()
+                .map(|&plr| (plr, self.doc.dom.descendants_of(plr).map(|i| i.referent()).collect()))
+                .collect();
             self.with_side(Side::Server, |rt, _, _| {
                 if let Some(p) = players {
-                    rt.fire(p, "PlayerAdded", vec![rt.inst(player)]);
-                    rt.notify_parent(player, Ref::none(), p, joined);
+                    for (plr, joined) in joined_batches {
+                        rt.fire(p, "PlayerAdded", vec![rt.inst(plr)]);
+                        rt.notify_parent(plr, Ref::none(), p, joined);
+                    }
                 }
                 for r in backpack {
                     rt.start_collected(r);
@@ -1321,6 +1418,11 @@ impl Game {
             self.with_side(Side::Client, |rt, _, _| rt.warm_queries());
             rustudio_core::load_trace::mark("play: client queries warmed");
             self.setup_client_player(core_scripts);
+            let n_extra = self.play.as_ref().map(|s| s.extra_clients.len()).unwrap_or(0);
+            for i in 0..n_extra {
+                self.with_extra_client(i, |rt, _, _| rt.warm_queries());
+                self.setup_extra_client_player(i);
+            }
             // The client's CoreScripts start synchronously here, between
             // two server frames. Re-anchor server timer wall clocks so
             // server waits do not burst-fire on the next frame.
@@ -1642,6 +1744,173 @@ impl Game {
         self.record(RepOp::Parent(player));
     }
 
+    /// Creates Players.Player2..PlayerN on the server for multi-client Play.
+    fn create_extra_players(&mut self) -> Vec<Ref> {
+        let indices: Vec<usize> = self
+            .play
+            .as_ref()
+            .map(|s| s.extra_clients.iter().map(|ec| ec.index).collect())
+            .unwrap_or_default();
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let root = self.doc.dom.root_ref();
+        let players = match self.doc.find_child(root, "Players") {
+            Some(p) => p,
+            None => self
+                .doc
+                .dom
+                .insert(root, InstanceBuilder::new("Players").with_name("Players")),
+        };
+        let mut created = Vec::with_capacity(indices.len());
+        for (slot, client_num) in indices.into_iter().enumerate() {
+            let name = format!("Player{client_num}");
+            let player = self.doc.dom.insert(
+                players,
+                InstanceBuilder::new("Player")
+                    .with_name(name.clone())
+                    .with_property("DisplayName", name)
+                    .with_property("UserId", -(client_num as i64)),
+            );
+            if let Some(sp) = self.doc.find_child(root, "StarterPlayer") {
+                for (from, to) in mech::STARTER_PLAYER_TO_PLAYER {
+                    if let Some(v) = self.doc.prop(sp, from) {
+                        if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
+                            inst.properties.insert(ustr(to), v);
+                        }
+                    }
+                }
+            }
+            let backpack = self.doc.dom.insert(
+                player,
+                InstanceBuilder::new("Backpack").with_name("Backpack"),
+            );
+            self.doc.dom.insert(
+                player,
+                InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
+            );
+            self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
+            if let Some(from) = self.doc.find_child(root, "StarterPack") {
+                for k in self
+                    .doc
+                    .dom
+                    .get_by_ref(from)
+                    .map(|i| i.children().to_vec())
+                    .unwrap_or_default()
+                {
+                    let c = self.doc.dom.clone_within(k);
+                    self.doc.dom.transfer_within(c, backpack);
+                }
+            }
+            self.doc.mark_tree(player);
+            if let Some(ec) = self.play.as_mut().and_then(|p| p.extra_clients.get_mut(slot)) {
+                ec.player = player;
+            }
+            self.record(RepOp::Parent(player));
+            created.push(player);
+        }
+        created
+    }
+
+    /// Sets up LocalPlayer, PlayerGui, PlayerScripts, and starts LocalScripts
+    /// for an additional simulated client (`--clients N`, 2..=N).
+    fn setup_extra_client_player(&mut self, idx: usize) {
+        let Some(cplayer) = self
+            .play
+            .as_ref()
+            .and_then(|s| s.extra_clients.get(idx))
+            .and_then(|ec| ec.map.s2c.get(&ec.player).copied())
+        else {
+            return;
+        };
+        self.with_extra_client(idx, |rt, _, map| {
+            let replicated: Vec<Ref> = map.c2s.keys().copied().collect();
+            replicate::note_server_humanoids(rt, &replicated);
+        });
+        let mut local = Vec::new();
+        if let Some(cdoc) = self
+            .play
+            .as_mut()
+            .and_then(|s| s.extra_clients.get_mut(idx))
+            .map(|ec| &mut ec.doc)
+        {
+            let root = cdoc.dom.root_ref();
+            if let Some(players) = cdoc.find_child(root, "Players") {
+                if let Some(i) = cdoc.dom.get_by_ref_mut(players) {
+                    i.properties
+                        .insert(ustr("LocalPlayer"), Variant::Ref(cplayer));
+                }
+                cdoc.mark_prop(players, ustr("LocalPlayer"));
+            }
+            let has_gui = cdoc.dom.get_by_ref(cplayer).is_some_and(|i| {
+                i.children()
+                    .iter()
+                    .any(|k| cdoc.dom.get_by_ref(*k).is_some_and(|c| c.class == "PlayerGui"))
+            });
+            if !has_gui {
+                let gui = cdoc
+                    .dom
+                    .insert(cplayer, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+                cdoc.mark_tree(gui);
+            }
+            let scripts = cdoc.dom.insert(
+                cplayer,
+                InstanceBuilder::new("PlayerScripts").with_name("PlayerScripts"),
+            );
+            if let Some(sps) = cdoc
+                .find_child(root, "StarterPlayer")
+                .and_then(|sp| cdoc.find_child(sp, "StarterPlayerScripts"))
+            {
+                for k in cdoc
+                    .dom
+                    .get_by_ref(sps)
+                    .map(|i| i.children().to_vec())
+                    .unwrap_or_default()
+                {
+                    let c = cdoc.dom.clone_within(k);
+                    cdoc.dom.transfer_within(c, scripts);
+                }
+            }
+            cdoc.mark_tree(scripts);
+            local = client_scripts(
+                cdoc,
+                &[cdoc.find_child(root, "ReplicatedFirst"), Some(cplayer)],
+            );
+            let services: Vec<Ref> = cdoc
+                .dom
+                .get_by_ref(root)
+                .map(|r| {
+                    r.children()
+                        .iter()
+                        .copied()
+                        .filter(|&c| {
+                            cdoc.dom
+                                .get_by_ref(c)
+                                .is_some_and(|i| i.class != "CoreGui" && i.class != "CorePackages")
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for svc in services {
+                for i in cdoc.dom.descendants_of(svc) {
+                    if i.class == "Script"
+                        && rustudio_render::scene::enum_u32(cdoc.prop(i.referent(), "RunContext")) == Some(2)
+                        && script_enabled(cdoc, i.referent())
+                        && !local.contains(&i.referent())
+                    {
+                        local.push(i.referent());
+                    }
+                }
+            }
+        }
+        self.with_extra_client(idx, |rt, _, _| {
+            for r in local {
+                rt.start_collected(r);
+            }
+            rt.dispatch();
+        });
+    }
+
     /// Client side of joining: LocalPlayer, PlayerScripts (client-only,
     /// filled from StarterPlayerScripts), then LocalScripts start.
     fn setup_client_player(
@@ -1888,9 +2157,12 @@ impl Game {
         };
         let Some(play) = self.play.as_ref().filter(|p| p.client.is_some()) else { return };
         let streaming = play.map.streaming();
-        if !streaming && ops.is_empty() && play.map.backlog() == 0 {
+        let n_extra = play.extra_clients.len();
+        let any_extra_backlog = play.extra_clients.iter().any(|ec| ec.map.backlog() > 0);
+        if !streaming && ops.is_empty() && play.map.backlog() == 0 && !any_extra_backlog {
             return;
         }
+        let extra_ops = if n_extra > 0 { Some(ops.clone()) } else { None };
         let player = play.player;
         self.with_side(Side::Client, |rt, server, map| {
             if let Some(server) = server {
@@ -1917,6 +2189,21 @@ impl Game {
             let _sc = rustudio_core::bench::scope("rep_dispatch");
             rt.dispatch();
         });
+        if let Some(base_ops) = extra_ops {
+            for i in 0..n_extra {
+                let ops_i = base_ops.clone();
+                self.with_extra_client(i, |rt, server, map| {
+                    if let Some(server) = server {
+                        if budgeted {
+                            replicate::apply_budgeted(server, rt, map, ops_i);
+                        } else {
+                            replicate::apply(server, rt, map, ops_i);
+                        }
+                    }
+                    rt.dispatch();
+                });
+            }
+        }
     }
 
     /// Legacy button input can reach server Scripts in the player's
@@ -1960,6 +2247,11 @@ impl Game {
         let Some(player) = self.play.as_ref().map(|p| p.player) else {
             return;
         };
+        let extra_players: Vec<Ref> = self
+            .play
+            .as_ref()
+            .map(|p| p.extra_clients.iter().map(|ec| ec.player).collect())
+            .unwrap_or_default();
         for _ in 0..2 {
             let to_server = self
                 .client_world()
@@ -2022,49 +2314,152 @@ impl Game {
                     rt.dispatch();
                 });
             }
+            for (idx, &eplayer) in extra_players.iter().enumerate() {
+                let extra_to_server = self
+                    .play
+                    .as_mut()
+                    .and_then(|s| s.extra_clients.get_mut(idx))
+                    .and_then(|ec| ec.side.world.as_mut())
+                    .map(|w| std::mem::take(&mut w.outbox))
+                    .unwrap_or_default();
+                if extra_to_server.is_empty() {
+                    continue;
+                }
+                let c2s_map = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.extra_clients.get(idx))
+                    .map(|ec| ec.map.c2s.clone())
+                    .unwrap_or_default();
+                self.with_side(Side::Server, |rt, _, _| {
+                    let c2s = |c: Ref| c2s_map.get(&c).copied();
+                    for msg in extra_to_server {
+                        if let RemoteKind::Reply(id, ok) = msg.kind {
+                            rt.finish_invoke(id, ok, &msg.args, &c2s);
+                            continue;
+                        }
+                        let Some(remote) = c2s_map.get(&msg.inst).copied() else {
+                            continue;
+                        };
+                        match msg.kind {
+                            RemoteKind::Event => rt.deliver_event(
+                                remote,
+                                "OnServerEvent",
+                                Some(eplayer),
+                                &msg.args,
+                                &c2s,
+                            ),
+                            RemoteKind::Invoke(id) => {
+                                rt.serve_invoke(remote, eplayer, id, &msg.args, &c2s)
+                            }
+                            RemoteKind::ToolEvent(ev) => rt.fire(remote, ev, vec![]),
+                            RemoteKind::Reply(..) => {}
+                        }
+                    }
+                    rt.dispatch();
+                });
+            }
             self.replicate();
-            let to_client = self
+            let raw_to_client = self
                 .server_world()
                 .map(|w| std::mem::take(&mut w.outbox))
                 .unwrap_or_default();
+            let mut primary_msgs = Vec::new();
+            let mut extra_msgs: Vec<Vec<rustudio_engine::runtime::RemoteMsg>> =
+                vec![Vec::new(); extra_players.len()];
+            for msg in raw_to_client {
+                match msg.target {
+                    None => {
+                        for bucket in &mut extra_msgs {
+                            bucket.push(msg.clone());
+                        }
+                        primary_msgs.push(msg);
+                    }
+                    Some(t) if t == player => primary_msgs.push(msg),
+                    Some(t) => {
+                        if let Some(pos) = extra_players.iter().position(|&ep| ep == t) {
+                            extra_msgs[pos].push(msg);
+                        }
+                    }
+                }
+            }
             // Behind the replication sent before them (Roblox keeps one order).
             let to_client = match self.play.as_mut() {
-                Some(s) => s.map.gate_remotes(to_client),
-                None => to_client,
+                Some(s) => s.map.gate_remotes(primary_msgs),
+                None => primary_msgs,
             };
             rustudio_engine::runtime::domains::services::perf::remotes(true, &to_client);
-            if to_client.is_empty() {
-                if self.client_world().is_none_or(|w| w.outbox.is_empty()) {
+            let mut any_delivered = !to_client.is_empty();
+            if !to_client.is_empty() {
+                self.with_side(Side::Client, |rt, _, map| {
+                    let m: &RepMap = map;
+                    let s2c = |s: Ref| m.s2c.get(&s).copied();
+                    for msg in to_client {
+                        match msg.kind {
+                            RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
+                                if let Some(remote)=m.s2c.get(&msg.inst).copied() {
+                                    rustudio_engine::runtime::domains::web_social::engine_message(rt,remote,Ref::none(),&msg.args,&s2c);
+                                }
+                            }
+                            RemoteKind::Event => {
+                                if let Some(remote) = m.s2c.get(&msg.inst).copied() {
+                                    rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
+                                }
+                            }
+                            RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
+                            RemoteKind::Invoke(id) => {
+                                if let Some(remote) = m.s2c.get(&msg.inst).copied() {
+                                    rt.serve_client_invoke(remote, id, &msg.args, &s2c);
+                                }
+                            }
+                            RemoteKind::ToolEvent(..) => {}
+                        }
+                    }
+                    rt.dispatch();
+                });
+            }
+            for (idx, bucket) in extra_msgs.into_iter().enumerate() {
+                let gated = match self.play.as_mut().and_then(|s| s.extra_clients.get_mut(idx)) {
+                    Some(ec) => ec.map.gate_remotes(bucket),
+                    None => bucket,
+                };
+                if gated.is_empty() {
+                    continue;
+                }
+                any_delivered = true;
+                self.with_extra_client(idx, |rt, _, map| {
+                    let s2c = |s: Ref| map.s2c.get(&s).copied();
+                    for msg in gated {
+                        match msg.kind {
+                            RemoteKind::Event => {
+                                if let Some(remote) = map.s2c.get(&msg.inst).copied() {
+                                    rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
+                                }
+                            }
+                            RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
+                            RemoteKind::Invoke(id) => {
+                                if let Some(remote) = map.s2c.get(&msg.inst).copied() {
+                                    rt.serve_client_invoke(remote, id, &msg.args, &s2c);
+                                }
+                            }
+                            RemoteKind::ToolEvent(..) => {}
+                        }
+                    }
+                    rt.dispatch();
+                });
+            }
+            if !any_delivered {
+                let primary_empty = self.client_world().is_none_or(|w| w.outbox.is_empty());
+                let extras_empty = self.play.as_ref().is_none_or(|s| {
+                    s.extra_clients
+                        .iter()
+                        .all(|ec| ec.side.world.as_ref().is_none_or(|w| w.outbox.is_empty()))
+                });
+                if primary_empty && extras_empty {
                     break;
                 }
                 continue;
             }
-            self.with_side(Side::Client, |rt, _, map| {
-                let m: &RepMap = map;
-                let s2c = |s: Ref| m.s2c.get(&s).copied();
-                for msg in to_client {
-                    match msg.kind {
-                        RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
-                            if let Some(remote)=m.s2c.get(&msg.inst).copied() {
-                                rustudio_engine::runtime::domains::web_social::engine_message(rt,remote,Ref::none(),&msg.args,&s2c);
-                            }
-                        }
-                        RemoteKind::Event => {
-                            if let Some(remote) = m.s2c.get(&msg.inst).copied() {
-                                rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
-                            }
-                        }
-                        RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
-                        RemoteKind::Invoke(id) => {
-                            if let Some(remote) = m.s2c.get(&msg.inst).copied() {
-                                rt.serve_client_invoke(remote, id, &msg.args, &s2c);
-                            }
-                        }
-                        RemoteKind::ToolEvent(..) => {}
-                    }
-                }
-                rt.dispatch();
-            });
         }
     }
 
@@ -4059,6 +4454,9 @@ impl Game {
         self.with_side(Side::Server, |rt, _, _| rustudio_engine::anim_replicate::publish(&rt.lua));
         if let Some(s) = self.play.as_mut() {
             s.map.begin_frame(dt as f64);
+            for ec in &mut s.extra_clients {
+                ec.map.begin_frame(dt as f64);
+            }
         }
         self.replicate();
         self.handover_frame();
@@ -4704,6 +5102,26 @@ impl Game {
                 }
             });
             drop(lua_sc);
+            let n_extra = self.play.as_ref().map(|s| s.extra_clients.len()).unwrap_or(0);
+            for i in 0..n_extra {
+                self.with_extra_client(i, |rt, _, _| {
+                    let rs = rt.world_mut().and_then(|w| w.d().find_child(w.d().dom.root_ref(), "RunService"));
+                    if let Some(mut w) = rt.world_mut() {
+                        w.realtime = realtime;
+                    }
+                    if let Some(rs) = rs {
+                        let d = || Value::Number(dt as f64);
+                        rt.fire(rs, "PostSimulation", vec![d()]);
+                        rt.fire(rs, "Heartbeat", vec![d()]);
+                        rt.step(dt as f64);
+                        rt.fire(rs, "RenderStepped", vec![d()]);
+                        rt.fire(rs, "PreRender", vec![d()]);
+                        rt.dispatch();
+                    } else {
+                        rt.step(dt as f64);
+                    }
+                });
+            }
             if let Some((seat, ti, tf, si, sf)) = vehicle_changed {
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.apply_prop(seat, "Throttle", Variant::Int32(ti));
@@ -5014,6 +5432,34 @@ impl Game {
         self.shown_front();
     }
 
+
+    /// Runs a Luau chunk on a specific client (`1` = primary client, `2..=N` =
+    /// extra simulated clients under `--clients N`).
+    pub fn run_luau_client(&mut self, client_index: usize, code: &str) -> Option<String> {
+        if client_index <= 1 {
+            return self.run_luau(Side::Client, code);
+        }
+        let idx = client_index - 2;
+        self.server_front();
+        let id = rustudio_engine::runtime::security::COMMAND;
+        let r = self.with_extra_client(idx, |rt, _, _| {
+            let out = rustudio_engine::runtime::security::with_main_identity(&rt.lua, id, || {
+                let env = rustudio_engine::globals_parity::harness_env(&rt.lua)?;
+                let f = rt.lua.load(code).set_name("=harness").set_environment(env).into_function()?;
+                let th = rustudio_engine::runtime::domains::assets_cloud::scene::create_thread(&rt.lua, f)?;
+                th.resume::<mlua::MultiValue>(()).map(|_| ())
+            })
+            .err()
+            .map(|e| rustudio_engine::runtime::describe_error(&e));
+            rt.dispatch();
+            out
+        });
+        self.shown_front();
+        match r {
+            Some(err) => err,
+            None => Some(format!("client:{client_index} does not exist (start with --clients {client_index})")),
+        }
+    }
 
     /// Runs a Luau chunk on one side of the Play session (test harness);
     /// its prints go to Output like a script's. Returns an error message.
@@ -7999,6 +8445,98 @@ mod autoplay_sound_tests {
             game.run_luau(Side::Client, r#"
                 assert(_G.got == "hello", "got=" .. tostring(_G.got))
                 assert(_G.attr == "hello", "attr=" .. tostring(_G.attr))
+            "#),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_client_isolates_local_players_and_routes_remotes() {
+        rustudio_core::rustudio_settings::set_clients(2);
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let rs = game.doc.find_child(root, "ReplicatedStorage")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage")));
+        game.doc.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("Bus"));
+        game.start_play_joined();
+        rustudio_core::rustudio_settings::set_clients(1);
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Server sees 2 distinct Players; each client has its own LocalPlayer and isolated _G.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plrs = game:GetService("Players"):GetPlayers()
+                assert(#plrs == 2, "expected 2 players, got " .. #plrs)
+                _G.seen = {}
+                local bus = game:GetService("ReplicatedStorage").Bus
+                bus.OnServerEvent:Connect(function(plr, tag)
+                    _G.seen[plr.Name] = tag
+                    if tag == "from2" then
+                        bus:FireClient(plr, "only2")
+                    end
+                end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_client(1, r#"
+                local lp = game:GetService("Players").LocalPlayer
+                assert(lp ~= nil, "c1 LocalPlayer nil")
+                _G.who = "c1"
+                _G.got = {}
+                local bus = game:GetService("ReplicatedStorage").Bus
+                bus.OnClientEvent:Connect(function(v) table.insert(_G.got, v) end)
+                bus:FireServer("from1")
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_client(2, r#"
+                local lp = game:GetService("Players").LocalPlayer
+                assert(lp ~= nil and lp.Name == "Player2", "c2 LocalPlayer=" .. tostring(lp and lp.Name))
+                assert(_G.who == nil, "_G leaked from client 1")
+                _G.who = "c2"
+                _G.got = {}
+                local bus = game:GetService("ReplicatedStorage").Bus
+                bus.OnClientEvent:Connect(function(v) table.insert(_G.got, v) end)
+                bus:FireServer("from2")
+            "#),
+            None
+        );
+        for _ in 0..4 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Server broadcasts to all clients + sets a replicated Attribute.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                assert(_G.seen["Player2"] == "from2", "server missed client 2")
+                local count = 0
+                for _ in pairs(_G.seen) do count += 1 end
+                assert(count == 2, "expected 2 distinct senders, got " .. count)
+                local rs = game:GetService("ReplicatedStorage")
+                rs:SetAttribute("Shared", "ok")
+                rs.Bus:FireAllClients("both")
+            "#),
+            None
+        );
+        for _ in 0..4 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Client 1 got ONLY "both" (not "only2"); Client 2 got "only2" AND "both"; both see Attribute.
+        assert_eq!(
+            game.run_luau_client(1, r#"
+                assert(#_G.got == 1 and _G.got[1] == "both", "c1 got=" .. table.concat(_G.got, ","))
+                assert(game:GetService("ReplicatedStorage"):GetAttribute("Shared") == "ok")
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau_client(2, r#"
+                assert(#_G.got == 2 and _G.got[1] == "only2" and _G.got[2] == "both", "c2 got=" .. table.concat(_G.got, ","))
+                assert(game:GetService("ReplicatedStorage"):GetAttribute("Shared") == "ok")
             "#),
             None
         );

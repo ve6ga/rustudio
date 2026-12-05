@@ -135,6 +135,10 @@ pub struct RemoteMsg {
     pub inst: Ref,
     pub kind: RemoteKind,
     pub args: Vec<Xfer>,
+    /// Server-side Player ref for targeted server→client calls (`FireClient` /
+    /// `InvokeClient`). `None` for broadcasts (`FireAllClients`), replies, and
+    /// client→server messages.
+    pub target: Option<Ref>,
 }
 
 /// Everything Lua callbacks touch, stored as Lua app data.
@@ -6342,6 +6346,7 @@ fn call_method_routed(
                     inst: this,
                     kind: RemoteKind::Event,
                     args: payload,
+                    target: None,
                 });
             }
             none()
@@ -6350,11 +6355,16 @@ fn call_method_routed(
             if world(lua)?.side != Side::Server {
                 return Err(rt_err(format!("{name} can only be called from the server")));
             }
-            if name == "FireClient" && opt_inst(&arg(&args, 1)).is_none() {
-                return Err(rt_err("FireClient: player argument must be a Player"));
-            }
-            // One client: FireClient(player, …) and FireAllClients(…) both reach it,
-            // except FireAllClients before any Player has joined has no recipients
+            let target_player = if name == "FireClient" {
+                let p = opt_inst(&arg(&args, 1));
+                if p.is_none() {
+                    return Err(rt_err("FireClient: player argument must be a Player"));
+                }
+                p
+            } else {
+                None
+            };
+            // FireAllClients before any Player has joined has no recipients
             // (Roblox does not replay pre-join FireAllClients to future players).
             let skip = if name == "FireClient" { 2 } else { 1 };
             let payload: Vec<Xfer> = args.iter().skip(skip).map(|v| export(v, 0)).collect();
@@ -6376,6 +6386,7 @@ fn call_method_routed(
                     inst: this,
                     kind: RemoteKind::Event,
                     args: payload,
+                    target: target_player,
                 });
             }
             none()
@@ -9192,7 +9203,7 @@ function __rs_lua_methods.InvokeClient(self, player, ...)
     if not __rs_has_peer() then
         error("InvokeClient can only be called from the server", 2)
     end
-    __rs_invoke_server(self, running(), ...)
+    __rs_invoke_client(self, player, running(), ...)
     return yield()
 end
 -- Client side of InvokeClient: like Roblox, the call is held until
@@ -9265,6 +9276,42 @@ impl Runtime {
                     inst: remote,
                     kind: RemoteKind::Invoke(id),
                     args: payload,
+                    target: None,
+                });
+                Ok(())
+            })?,
+        )?;
+        g.set(
+            "__rs_invoke_client",
+            lua.create_function(|lua, args: MultiValue| {
+                let mut it = args.into_iter();
+                let remote = it
+                    .next()
+                    .and_then(|v| opt_inst(&v))
+                    .ok_or_else(|| rt_err("InvokeClient: bad remote"))?;
+                let target = it
+                    .next()
+                    .and_then(|v| opt_inst(&v))
+                    .ok_or_else(|| rt_err("InvokeClient: bad player"))?;
+                let th = match it.next() {
+                    Some(Value::Thread(t)) => t,
+                    _ => return Err(rt_err("InvokeClient must be called from a script thread")),
+                };
+                let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
+                let id = {
+                    let mut inv = lua
+                        .app_data_mut::<Invokes>()
+                        .ok_or_else(|| rt_err("invokes missing"))?;
+                    inv.next += 1;
+                    let id = inv.next;
+                    inv.waiting.insert(id, th);
+                    id
+                };
+                world(lua)?.outbox.push(RemoteMsg {
+                    inst: remote,
+                    kind: RemoteKind::Invoke(id),
+                    args: payload,
+                    target: Some(target),
                 });
                 Ok(())
             })?,
@@ -9280,6 +9327,7 @@ impl Runtime {
                     inst: Ref::none(),
                     kind: RemoteKind::Reply(id, ok),
                     args: payload,
+                    target: None,
                 });
                 Ok(())
             })?,

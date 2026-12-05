@@ -154,6 +154,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 inst,
                 kind: RemoteKind::Event,
                 args: xs,
+                target: None,
             });
             Ok(())
         })?,

@@ -227,7 +227,10 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --log FILE           with --screenshot: write the Output lines to FILE
   --key NAME@S[:HOLD]  press a key at S seconds (held HOLD seconds)
   --shift S:HOLD       hold Shift from S seconds for HOLD seconds
-  --luau server|client FILE@S  run the Luau in FILE on that side of Play at S
+  --clients N          number of simulated clients in Play (default 1; also
+                       RUSTUDIO_CLIENTS). Target extra clients with
+                       --luau client:2 FILE@S
+  --luau server|client[:N] FILE@S  run the Luau in FILE on that side of Play at S
                        seconds (with --play; see --from-play)
   --action NAME@S      run a Studio menu action by id at S seconds (e.g. panel_output)
   --move X,Y@S         move the pointer to view position X,Y (hover)
@@ -903,15 +906,37 @@ pub fn run() -> eframe::Result<()> {
                     None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
                 }
             }
+            "--clients" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => rustudio_core::rustudio_settings::set_clients(n),
+                    _ => {
+                        eprintln!("--clients: expected integer >= 1, got {v:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--luau" => {
-                // --luau server|client FILE@S
+                // --luau server|client[:N] FILE@S
                 let side = args.next().unwrap_or_default();
                 let v = args.next().unwrap_or_default();
                 match v.rsplit_once('@').and_then(|(f, at)| {
                     Some((std::fs::read_to_string(f).ok()?, at.parse::<f32>().ok()?))
                 }) {
                     Some((code, at)) => {
-                        actions.push((at, app::HarnessAction::Luau(side != "client", code)))
+                        if let Some(rest) = side.strip_prefix("client:") {
+                            match rest.parse::<usize>() {
+                                Ok(n) if n >= 1 => {
+                                    actions.push((at, app::HarnessAction::LuauClient(n, code)))
+                                }
+                                _ => {
+                                    eprintln!("--luau: bad client index in {side:?} (expected client:N with N >= 1)");
+                                    std::process::exit(2);
+                                }
+                            }
+                        } else {
+                            actions.push((at, app::HarnessAction::Luau(side != "client", code)))
+                        }
                     }
                     None => eprintln!("--luau: can't read {v:?} (FILE@SECONDS)"),
                 }

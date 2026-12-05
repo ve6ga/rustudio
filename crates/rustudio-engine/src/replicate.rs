@@ -1619,7 +1619,7 @@ mod tests {
         }
         c.dispatch();
         assert!(map.backlog() > 0, "2461 instances don't fit a 0.3 ms budget");
-        let msg = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![] };
+        let msg = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![], target: None };
         assert!(map.gate_remotes(vec![msg]).is_empty(), "a remote waits for the replication before it");
         while map.backlog() > 0 && frames < 10_000 {
             frames += 1;
@@ -1693,7 +1693,7 @@ mod tests {
             assert_eq!(read(1), Some(value(10.0)));
             assert_eq!(read(35), Some(value(0.0)));
         }
-        let remote = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![] };
+        let remote = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![], target: None };
         assert!(map.gate_remotes(vec![remote]).is_empty());
 
         d.dom.get_by_ref_mut(parts[35]).unwrap().properties.insert(ustr("CFrame"), value(20.0));
@@ -2156,6 +2156,7 @@ mod tests {
             inst: Ref::none(),
             kind: crate::runtime::RemoteKind::Event,
             args: Vec::new(),
+            target: None,
         };
 
         // Frame 0: enqueue replication + s2c remote + c2s remote; none arrive yet.

@@ -1884,7 +1884,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             xs.extend(it.map(|v| export(&v, 0)));
             let mut w = world(lua)?;
             if w.side == Side::Client {
-                w.outbox.push(RemoteMsg { inst: r, kind: RemoteKind::Event, args: xs });
+                w.outbox.push(RemoteMsg { inst: r, kind: RemoteKind::Event, args: xs, target: None });
             }
             Ok(())
         })?,
