@@ -3130,9 +3130,8 @@ impl Game {
             // another's: the clients join one a frame, step_join)
             map.for_player = Some(Ref::none());
             let (s2c_lag, c2s_lag) = configured_network_lag();
-            if s2c_lag > 0.0 || c2s_lag > 0.0 {
-                map.set_network_lag(s2c_lag, c2s_lag);
-            }
+            map.set_network_lag(s2c_lag, c2s_lag);
+            map.set_network_impairment(rustudio_core::rustudio_settings::jitter_ms() / 1000.0, rustudio_core::rustudio_settings::packet_loss());
             rustudio_engine::runtime::domains::services::populate_starting_tree(&mut cdoc, Side::Client);
             let cs = init_client_core_scripts(&mut cdoc);
             client_docs.push((cdoc, map, cs));
@@ -3757,9 +3756,8 @@ impl Game {
             Some(Ref::none()),
             shared_index,
         );
-        if s2c_lag > 0.0 || c2s_lag > 0.0 {
-            map.set_network_lag(s2c_lag, c2s_lag);
-        }
+        map.set_network_lag(s2c_lag, c2s_lag);
+        map.set_network_impairment(rustudio_core::rustudio_settings::jitter_ms() / 1000.0, rustudio_core::rustudio_settings::packet_loss());
         let cs = if remote {
             map.retain_for_guest();
             side.world.as_mut()?.play_peer = Some(Box::default());

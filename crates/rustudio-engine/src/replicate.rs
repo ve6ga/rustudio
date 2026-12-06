@@ -425,6 +425,9 @@ pub struct RepMap {
     s2c_lag_s: f64,
     /// Simulated client → server one-way latency (seconds).
     c2s_lag_s: f64,
+    jitter_s: f64,
+    packet_loss: f64,
+    random_state: u64,
     /// Client Ref properties whose server target hasn't reached the client
     /// yet: server target -> (client instance, property).
     pending_refs: rustc_hash::FxHashMap<Ref, Vec<(Ref, String)>>,
@@ -804,6 +807,29 @@ impl RepMap {
         self.c2s_lag_s = if c2s_secs.is_finite() && c2s_secs > 0.0 { c2s_secs } else { 0.0 };
     }
 
+    pub fn set_network_impairment(&mut self, jitter_s: f64, packet_loss: f64) {
+        self.jitter_s = if jitter_s.is_finite() && jitter_s > 0.0 { jitter_s } else { 0.0 };
+        self.packet_loss = if packet_loss.is_finite() { packet_loss.clamp(0.0, 100.0) } else { 0.0 };
+    }
+
+    fn random_unit(&mut self) -> f64 {
+        self.random_state = self.random_state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut x = self.random_state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((x ^ (x >> 31)) >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+
+    fn delivery_time(&mut self, lag: f64) -> f64 {
+        let jitter = if self.jitter_s > 0.0 { (2.0 * self.random_unit() - 1.0) * self.jitter_s } else { 0.0 };
+        self.sim_time + (lag + jitter).max(0.0)
+    }
+
+    fn drop_unreliable(&mut self, m: &RemoteMsg) -> bool {
+        matches!(m.kind, crate::runtime::RemoteKind::UnreliableEvent)
+            && self.packet_loss > 0.0 && self.random_unit() * 100.0 < self.packet_loss
+    }
+
     pub fn s2c_lag(&self) -> f64 {
         self.s2c_lag_s
     }
@@ -890,11 +916,7 @@ impl RepMap {
             return;
         }
         let now = Instant::now();
-        let deliver_at = if self.s2c_lag_s > 0.0 {
-            self.sim_time + self.s2c_lag_s
-        } else {
-            0.0
-        };
+        let deliver_at = self.delivery_time(self.s2c_lag_s);
         for r in urgent {
             if self.queued_arrivals.insert(r) {
                 self.seq += 1;
@@ -972,11 +994,7 @@ impl RepMap {
                 }
             }
             self.seq += 1;
-            let deliver_at = if self.s2c_lag_s > 0.0 {
-                self.sim_time + self.s2c_lag_s
-            } else {
-                0.0
-            };
+            let deliver_at = self.delivery_time(self.s2c_lag_s);
             self.queue.push_back(Pending { seq: self.seq, at: now, deliver_at, kind: PendingKind::Op(op) });
         }
     }
@@ -984,21 +1002,28 @@ impl RepMap {
     /// The client → server remote calls that may cross now (delayed by
     /// `c2s_lag_s` when simulated network latency is enabled).
     pub fn gate_client_remotes(&mut self, mut msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+        msgs.retain(|m| !self.drop_unreliable(m));
         order_remote_batch(&mut msgs);
-        if self.c2s_lag_s <= 0.0 && self.c2s_held.is_empty() {
+        if self.c2s_lag_s <= 0.0 && self.jitter_s <= 0.0 && self.c2s_held.is_empty() {
             return msgs;
         }
-        let deliver_at = self.sim_time + self.c2s_lag_s;
         for m in msgs {
-            self.c2s_held.push_back((deliver_at, m));
+            let at = self.delivery_time(self.c2s_lag_s);
+            self.c2s_held.push_back((at, m));
         }
         let mut out = Vec::new();
-        while let Some((at, _)) = self.c2s_held.front() {
-            if *at > self.sim_time + 1e-9 {
-                break;
+        let mut waiting = VecDeque::new();
+        let mut reliable_blocked = false;
+        while let Some((at, m)) = self.c2s_held.pop_front() {
+            let unreliable = matches!(m.kind, crate::runtime::RemoteKind::UnreliableEvent);
+            if at <= self.sim_time + 1e-9 && (unreliable || !reliable_blocked) {
+                out.push(m);
+            } else {
+                reliable_blocked |= !unreliable;
+                waiting.push_back((at, m));
             }
-            out.push(self.c2s_held.pop_front().unwrap().1);
         }
+        self.c2s_held = waiting;
         out
     }
 
@@ -1007,7 +1032,9 @@ impl RepMap {
     /// simulated `s2c_lag_s`); `UnreliableRemoteEvent` calls obey `s2c_lag_s`
     /// without stalling behind reliable replication backlog.
     pub fn gate_remotes(&mut self, mut msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+        msgs.retain(|m| !self.drop_unreliable(m));
         if self.s2c_lag_s <= 0.0
+            && self.jitter_s <= 0.0
             && self.queue.is_empty()
             && self.held.is_empty()
             && self.unreliable_s2c_held.is_empty()
@@ -1015,12 +1042,8 @@ impl RepMap {
             order_remote_batch(&mut msgs);
             return msgs;
         }
-        let deliver_at = if self.s2c_lag_s > 0.0 {
-            self.sim_time + self.s2c_lag_s
-        } else {
-            0.0
-        };
         for m in msgs {
+            let deliver_at = self.delivery_time(self.s2c_lag_s);
             if matches!(m.kind, crate::runtime::RemoteKind::UnreliableEvent) {
                 self.unreliable_s2c_held.push_back((deliver_at, m));
             } else {
@@ -1035,12 +1058,16 @@ impl RepMap {
             }
             out.push(self.held.pop_front().unwrap().2);
         }
-        while let Some((at, _)) = self.unreliable_s2c_held.front() {
-            if *at > self.sim_time + 1e-9 {
-                break;
+        // (jitter can make a later unreliable call due before an earlier one)
+        let mut waiting = VecDeque::new();
+        while let Some((at, m)) = self.unreliable_s2c_held.pop_front() {
+            if at <= self.sim_time + 1e-9 {
+                out.push(m);
+            } else {
+                waiting.push_back((at, m));
             }
-            out.push(self.unreliable_s2c_held.pop_front().unwrap().1);
         }
+        self.unreliable_s2c_held = waiting;
         out
     }
 }
@@ -2130,7 +2157,7 @@ pub fn apply_immediate_with_deferred(
 pub fn apply_budgeted(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
     map.enqueue(ops);
     let realtime = client.world_mut().is_some_and(|w| w.realtime);
-    let respect_lag = map.s2c_lag_s > 0.0;
+    let respect_lag = map.s2c_lag_s > 0.0 || map.jitter_s > 0.0;
     drain(server, client, map, realtime && map.budgeting, respect_lag, true)
 }
 
@@ -5753,6 +5780,30 @@ mod tests {
         assert_eq!(after, Some(42));
         assert_eq!(map.gate_remotes(vec![]).len(), 1);
         assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
+    }
+
+    #[test]
+    fn jitter_and_loss_are_deterministic_and_preserve_reliable() {
+        let message = |kind| RemoteMsg { inst: Ref::none(), target: None, kind, args: Vec::new() };
+        let mut a = RepMap::default();
+        let mut b = RepMap::default();
+        a.set_network_lag(0.1, 0.1);
+        b.set_network_lag(0.1, 0.1);
+        a.set_network_impairment(0.04, 25.0);
+        b.set_network_impairment(0.04, 25.0);
+        let msgs: Vec<_> = (0..10000).map(|_| message(crate::runtime::RemoteKind::UnreliableEvent)).collect();
+        assert!(a.gate_remotes(msgs.clone()).is_empty());
+        assert!(b.gate_remotes(msgs).is_empty());
+        let times: Vec<_> = a.unreliable_s2c_held.iter().map(|(at, _)| *at).collect();
+        assert_eq!(times, b.unreliable_s2c_held.iter().map(|(at, _)| *at).collect::<Vec<_>>());
+        assert!((7300..=7700).contains(&times.len()));
+        assert!(times.iter().any(|t| *t < 0.08));
+        assert!(times.iter().any(|t| *t > 0.12));
+        let mut map = RepMap::default();
+        map.set_network_impairment(0.0, 100.0);
+        let msgs = vec![message(crate::runtime::RemoteKind::UnreliableEvent), message(crate::runtime::RemoteKind::Event)];
+        assert_eq!(map.gate_remotes(msgs.clone()).len(), 1);
+        assert_eq!(map.gate_client_remotes(msgs).len(), 1);
     }
 
     /// Asymmetric inbound/outbound lag (`set_network_lag(s2c, c2s)`) delays each
