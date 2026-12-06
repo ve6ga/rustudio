@@ -1631,6 +1631,24 @@ pub fn rtt_ms() -> f64 {
     0.0
 }
 
+static CLI_JITTER_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+static CLI_PACKET_LOSS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn network_setting(value: &AtomicU64, env: &str, max: f64) -> f64 {
+    let bits = value.load(Ordering::Relaxed);
+    let n = if bits == u64::MAX {
+        std::env::var(env).ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0)
+    } else {
+        f64::from_bits(bits)
+    };
+    if n.is_finite() && (0.0..=max).contains(&n) { n } else { 0.0 }
+}
+
+pub fn set_jitter_ms(ms: f64) { CLI_JITTER_MS.store(ms.to_bits(), Ordering::Relaxed); }
+pub fn jitter_ms() -> f64 { network_setting(&CLI_JITTER_MS, "RUSTUDIO_JITTER_MS", f64::MAX) }
+pub fn set_packet_loss(pct: f64) { CLI_PACKET_LOSS.store(pct.to_bits(), Ordering::Relaxed); }
+pub fn packet_loss() -> f64 { network_setting(&CLI_PACKET_LOSS, "RUSTUDIO_PACKET_LOSS", 100.0) }
+
 /// One-way simulated replication & remote lag in seconds (`rtt_ms() / 2000.0`).
 pub fn one_way_lag_s() -> f64 {
     rtt_ms() / 2000.0

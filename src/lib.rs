@@ -190,9 +190,6 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --audio              with --headless / --no-render: play sound (default silent)
   --fixed-dt DT        deterministic stepping: every frame advances the game by
                        exactly DT (1/60, 0.0166 or 60hz) and frames run as fast
-  --rtt MS             simulate round-trip network latency in milliseconds
-                       (one-way lag = MS/2 on replication and remotes; also
-                       RUSTUDIO_RTT_MS)
                        as the machine allows. Harness times (--key, --luau,
                        --shots, --seconds), os.clock, tick, os.time, time,
                        DateTime.now, task.wait, RunService deltas and
@@ -203,6 +200,11 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        assets arrive, table/function addresses in tostring,
                        GUIDs. tick / os.time / os.date / DateTime.now start at
                        2026-01-01 00:00 UTC (RUSTUDIO_EPOCH=SECONDS to change)
+  --rtt MS             simulated round-trip latency (also RUSTUDIO_RTT_MS)
+  --jitter-ms MS       seeded one-way jitter (also RUSTUDIO_JITTER_MS)
+  --packet-loss PCT    unreliable packet loss 0..100 (also RUSTUDIO_PACKET_LOSS)
+  --record-video FILE  record headless rendered frames to MP4 with ffmpeg
+  --video-fps N        recording frame rate (default 30)
   --screenshot FILE    draw ~120 frames, save the window as PNG, exit
   --self-test FILE     drive the editor with scripted input, write results, exit
   --shot-after S       with --screenshot: take it S seconds after start
@@ -797,6 +799,8 @@ pub fn run() -> eframe::Result<()> {
     let mut portrait = false;
     let mut headless = false;
     let mut no_render = false;
+    let mut record_video = None;
+    let mut video_fps = 30u32;
     let mut show_core_ui: Option<bool> = None;
     let mut seconds_given = false;
     let mut fixed_dt: Option<f64> = None;
@@ -1008,6 +1012,18 @@ pub fn run() -> eframe::Result<()> {
                     }
                 }
             }
+            "--jitter-ms" | "--packet-loss" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<f64>() {
+                    Ok(n) if n.is_finite() && n >= 0.0 && (a != "--packet-loss" || n <= 100.0) => {
+                        if a == "--jitter-ms" { rustudio_core::rustudio_settings::set_jitter_ms(n); }
+                        else { rustudio_core::rustudio_settings::set_packet_loss(n); }
+                    }
+                    _ => { eprintln!("{a}: invalid value {v:?}"); std::process::exit(2); }
+                }
+            }
+            "--record-video" => record_video = Some(PathBuf::from(args.next().unwrap_or_else(|| { eprintln!("--record-video requires a path"); std::process::exit(2) }))),
+            "--video-fps" => { video_fps = args.next().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0).unwrap_or_else(|| { eprintln!("--video-fps requires a positive integer"); std::process::exit(2) }); }
             "--result" => result = args.next().map(PathBuf::from),
             "--plugin" => plugin_files.extend(args.next().map(PathBuf::from)),
             // An installed (Creator Store) plugin: ASSETID:FILE, named cloud_<id>.
@@ -1248,6 +1264,10 @@ pub fn run() -> eframe::Result<()> {
             _ => open = Some(PathBuf::from(a)),
         }
     }
+    if record_video.is_some() && (!headless || no_render) {
+        eprintln!("--record-video requires --headless with rendering enabled");
+        std::process::exit(2);
+    }
     if headless && !no_ui {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
         std::process::exit(2);
@@ -1398,7 +1418,7 @@ pub fn run() -> eframe::Result<()> {
         let code = offscreen::run(
             wgpu_options,
             // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
-            offscreen::Options { size: px, render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
+            offscreen::Options { size: px, render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(), video: record_video.map(|path| (path, video_fps)) },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
             app::RustudioApp::frame,
         );

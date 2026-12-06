@@ -2119,9 +2119,8 @@ impl Game {
                 format!("{} ({label}: {tag})", self.doc.title),
             );
             let (s2c_lag, c2s_lag) = configured_network_lag();
-            if s2c_lag > 0.0 || c2s_lag > 0.0 {
-                map.set_network_lag(s2c_lag, c2s_lag);
-            }
+            map.set_network_lag(s2c_lag, c2s_lag);
+            map.set_network_impairment(rustudio_core::rustudio_settings::jitter_ms() / 1000.0, rustudio_core::rustudio_settings::packet_loss());
             let cs = init_client_core_scripts(&mut cdoc);
             client_docs.push((cdoc, map, cs));
         }
@@ -2538,9 +2537,8 @@ impl Game {
             format!("{} (Play: {name})", self.doc.title),
             Some(Ref::none()),
         );
-        if s2c_lag > 0.0 || c2s_lag > 0.0 {
-            map.set_network_lag(s2c_lag, c2s_lag);
-        }
+        map.set_network_lag(s2c_lag, c2s_lag);
+        map.set_network_impairment(rustudio_core::rustudio_settings::jitter_ms() / 1000.0, rustudio_core::rustudio_settings::packet_loss());
         let cs = init_client_core_scripts(&mut cdoc);
         let new_idx = client_count;
         if let Some(s) = self.play.as_mut() {

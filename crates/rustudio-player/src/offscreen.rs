@@ -23,6 +23,49 @@ pub struct Options {
     pub size: [u32; 2],
     pub render: bool,
     pub paced: bool,
+    pub video: Option<(std::path::PathBuf, u32)>,
+}
+
+struct Video {
+    child: std::process::Child,
+    fps: u32,
+    start: Instant,
+    frames: u64,
+}
+
+impl Video {
+    fn new(path: &std::path::Path, fps: u32, size: [u32; 2]) -> Result<Self, String> {
+        if size[0] % 2 != 0 || size[1] % 2 != 0 {
+            return Err("--record-video requires even window dimensions for yuv420p".into());
+        }
+        let child = std::process::Command::new("ffmpeg")
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", size[0], size[1]), "-r", &fps.to_string(), "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-n"])
+            .arg(path).stdin(std::process::Stdio::piped()).spawn()
+            .map_err(|e| format!("--record-video: cannot start ffmpeg: {e}"))?;
+        Ok(Self { child, fps, start: rustudio_core::sim_clock::now(), frames: 0 })
+    }
+
+    fn due(&self) -> u64 {
+        let elapsed = rustudio_core::sim_clock::now().saturating_duration_since(self.start).as_secs_f64();
+        (elapsed * self.fps as f64).floor() as u64 + 1
+    }
+
+    fn write(&mut self, image: &egui::ColorImage, size: [u32; 2], count: u64) -> Result<(), String> {
+        use std::io::Write;
+        if image.size != [size[0] as usize, size[1] as usize] { return Err("--record-video: GPU frame readback failed".into()); }
+        let mut bytes = Vec::with_capacity(image.pixels.len() * 4);
+        for pixel in &image.pixels { bytes.extend_from_slice(&pixel.to_array()); }
+        let stdin = self.child.stdin.as_mut().ok_or("--record-video: ffmpeg stdin closed")?;
+        for _ in 0..count { stdin.write_all(&bytes).map_err(|e| format!("--record-video: ffmpeg write failed: {e}"))?; }
+        self.frames += count;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        drop(self.child.stdin.take());
+        let status = self.child.wait().map_err(|e| format!("--record-video: waiting for ffmpeg failed: {e}"))?;
+        if status.success() { Ok(()) } else { Err(format!("--record-video: ffmpeg exited with {status}")) }
+    }
 }
 
 /// The wgpu device as eframe would make it (rustudio's limits and
@@ -128,6 +171,10 @@ pub fn run<A: eframe::App>(
     let size = [opts.size[0].max(1), opts.size[1].max(1)];
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
+    let mut video = match opts.video.as_ref().map(|(path, fps)| Video::new(path, *fps, size)).transpose() {
+        Ok(video) => video,
+        Err(e) => { eprintln!("{e}"); app.on_exit(); return 1; }
+    };
     let start = Instant::now();
     // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
     let hz = std::env::var("RUSTUDIO_HEADLESS_HZ")
@@ -226,8 +273,17 @@ pub fn run<A: eframe::App>(
                 renderer.free_texture(id);
             }
             drop(renderer);
-            if !shots.is_empty() {
+            let count = video.as_ref().map(|v| v.due().saturating_sub(v.frames)).unwrap_or(0);
+            if !shots.is_empty() || count > 0 {
                 let image = Arc::new(read_back(rs, t, size));
+                if count > 0 {
+                    if let Err(e) = video.as_mut().unwrap().write(&image, size, count) {
+                        eprintln!("{e}");
+                        if let Some(v) = video.take() { let _ = v.finish(); }
+                        app.on_exit();
+                        return 1;
+                    }
+                }
                 for user_data in shots {
                     events.push(egui::Event::Screenshot {
                         viewport_id: egui::ViewportId::ROOT,
@@ -252,6 +308,9 @@ pub fn run<A: eframe::App>(
         textures_delta.clear();
         if close {
             app.on_exit();
+            if let Some(v) = video.take() {
+                if let Err(e) = v.finish() { eprintln!("{e}"); return 1; }
+            }
             return 0;
         }
         if opts.paced {
