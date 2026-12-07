@@ -748,37 +748,51 @@ impl Game {
     /// live Humanoid rig in Workspace.
     /// A script-assigned `Player.Character` has no `hum_pre` and walks in the
     /// server's humanoid step (`npc_pre`). In Studio the owning client drives
-    /// it, so its Humanoid's MoveDirection (Humanoid:Move, the PlayerModule)
-    /// and Jump are taken from the client's copy each frame; a Jump is
-    /// consumed on the client once handed over.
+    /// it, so the walk reads its Humanoid's MoveDirection (Humanoid:Move, the
+    /// PlayerModule), WalkSpeed, AutoRotate and jump values from the client's
+    /// copy, and a Jump is consumed on the client once handed over. The
+    /// server's Humanoid isn't written (MoveDirection never replicates back to
+    /// its owner). While a script keeps the root on the server
+    /// (SetNetworkOwner(nil)) the client's input is ignored.
     fn external_character_input(&mut self, model: Ref) {
+        npc::EXT_INPUT.with(|e| *e.borrow_mut() = None);
+        // Studio's client fires CharacterAdded for any model set as its
+        // Player.Character (the PlayerModule's ControlModule binds the
+        // Humanoid it drives there); once per model.
+        thread_local!(static ADDED: std::cell::Cell<Ref> = std::cell::Cell::new(Ref::none()));
+        if ADDED.with(|a| a.replace(model)) != model {
+            let ids = self.play.as_ref().and_then(|s| Some((*s.map.s2c.get(&s.player)?, *s.map.s2c.get(&model)?)));
+            if let Some((cp, cm)) = ids {
+                self.with_side(Side::Client, |rt, _, _| {
+                    rt.fire(cp, "CharacterAdded", vec![rt.inst(cm)]);
+                    rt.dispatch();
+                });
+            } else {
+                ADDED.with(|a| a.set(Ref::none()));
+            }
+        }
         let Some(humanoid) = self.doc.dom.descendants_of(model).find(|i| i.class == "Humanoid").map(|i| i.referent()) else {
             return;
         };
+        let root = self.doc.dom.descendants_of(model).find(|i| i.name == "HumanoidRootPart").map(|i| i.referent());
+        if root.is_some_and(|r| rustudio_engine::runtime::domains::world::part::server_owned_roots(self.doc.id).contains(&r)) {
+            return;
+        }
         let Some(s) = self.play.as_mut() else { return };
         let Some(hc) = s.map.s2c.get(&humanoid).copied() else { return };
         let Some(cd) = s.other_doc.as_mut() else { return };
-        // The walk reads WalkSpeed / AutoRotate / jump values too: the owning
-        // client's copy is the one Studio simulates with (a game may set them
-        // only on the client).
-        let owned: Vec<_> = ["MoveDirection", "WalkSpeed", "AutoRotate", "UseJumpPower", "JumpPower", "JumpHeight"]
+        let mut input: HashMap<rbx_dom_weak::Ustr, Variant> = ["MoveDirection", "WalkSpeed", "AutoRotate", "UseJumpPower", "JumpPower", "JumpHeight"]
             .into_iter()
             .filter_map(|k| cd.prop(hc, k).map(|v| (ustr(k), v)))
             .collect();
-        let jump = matches!(cd.prop(hc, "Jump"), Some(Variant::Bool(true)));
-        if jump {
+        if matches!(cd.prop(hc, "Jump"), Some(Variant::Bool(true))) {
             if let Some(inst) = cd.dom.get_by_ref_mut(hc) {
                 inst.properties.insert(ustr("Jump"), Variant::Bool(false));
             }
             cd.mark_prop(hc, ustr("Jump"));
+            input.insert(ustr("Jump"), Variant::Bool(true));
         }
-        let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) else { return };
-        for (k, v) in owned {
-            inst.properties.insert(k, v);
-        }
-        if jump {
-            inst.properties.insert(ustr("Jump"), Variant::Bool(true));
-        }
+        npc::EXT_INPUT.with(|e| *e.borrow_mut() = Some((humanoid, input)));
     }
 
     fn active_character_model(&self) -> Option<Ref> {
@@ -4234,10 +4248,9 @@ impl Game {
             let _s = rustudio_core::bench::scope("p2_player_humanoid");
             hum_out = Some(self.hum_pre(dt));
         }
-        if hum_out.is_none() {
-            if let Some(model) = self.active_character_model() {
-                self.external_character_input(model);
-            }
+        match self.active_character_model() {
+            Some(model) if hum_out.is_none() => self.external_character_input(model),
+            _ => npc::EXT_INPUT.with(|e| *e.borrow_mut() = None),
         }
         {
             let _s = rustudio_core::bench::scope("p2_npc_pre");
