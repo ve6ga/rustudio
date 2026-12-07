@@ -6163,11 +6163,15 @@ impl Physics {
         let base_qp = self.world.query_pipeline_with_filter(
             rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&base_keep),
         );
-        let cast = |o: Vec3| -> Option<(f32, Vec3, rp::ColliderHandle)> {
+        // Each cast reports the hit and, when the ray starts inside a
+        // collider, that collider: the body has sunk into it.
+        let cast = |o: Vec3, l: f32| -> (Option<(f32, Vec3, rp::ColliderHandle)>, Option<rp::ColliderHandle>) {
             let ray = rp::Ray::new(rv(o), rp::Vector::new(0.0, -1.0, 0.0));
-            let (h0, hit0) = base_qp.cast_ray_and_get_normal(&ray, len, true)?;
+            let Some((h0, hit0)) = base_qp.cast_ray_and_get_normal(&ray, l, true) else {
+                return (None, None);
+            };
             if hit0.time_of_impact > 1e-5 {
-                return Some((hit0.time_of_impact, gv(hit0.normal), h0));
+                return (Some((hit0.time_of_impact, gv(hit0.normal), h0)), None);
             }
             let mut inside = [h0; 4];
             let mut inside_len = 1usize;
@@ -6179,15 +6183,17 @@ impl Physics {
                 let qp = self.world.query_pipeline_with_filter(
                     rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep),
                 );
-                let (h, hit) = qp.cast_ray_and_get_normal(&ray, len, true)?;
+                let Some((h, hit)) = qp.cast_ray_and_get_normal(&ray, l, true) else {
+                    return (None, Some(h0));
+                };
                 if hit.time_of_impact <= 1e-5 {
                     inside[inside_len] = h;
                     inside_len += 1;
                     continue;
                 }
-                return Some((hit.time_of_impact, gv(hit.normal), h));
+                return (Some((hit.time_of_impact, gv(hit.normal), h)), Some(h0));
             }
-            None
+            (None, Some(h0))
         };
         // The two outer rays (k = ±2) only add to a floor one of the three
         // inner rays found. Measured in Studio 0.747 over 0.2-stud strips: a
@@ -6198,22 +6204,49 @@ impl Physics {
         let mut hits: [(Vec3, (f32, Vec3, rp::ColliderHandle)); 5] =
             [(Vec3::ZERO, (0.0, Vec3::ZERO, rp::ColliderHandle::invalid())); 5];
         let mut hits_len = 0usize;
+        let mut sunk_into: Vec<rp::ColliderHandle> = Vec::new();
         for k in mech::FLOOR_RAYS_ALONG {
             if k.abs() > 1.0 && hits_len == 0 {
                 break;
             }
             let o = root + rot * Vec3::new(0.0, -s.y, k * s.z);
-            if let Some(h) = cast(o) {
+            let (hit, inside) = cast(o, len);
+            if let Some(h) = hit {
                 hits[hits_len] = (o, h);
                 hits_len += 1;
+            }
+            if let Some(ic) = inside {
+                sunk_into.push(ic);
             }
         }
         if hits_len == 0 {
             for (cx, cz) in mech::FLOOR_RAYS_CORNERS {
                 let o = root + rot * Vec3::new(cx * s.x, -s.y, cz * s.z);
-                if let Some(h) = cast(o) {
+                let (hit, inside) = cast(o, len);
+                if let Some(h) = hit {
                     hits[hits_len] = (o, h);
                     hits_len += 1;
+                }
+                if let Some(ic) = inside {
+                    sunk_into.push(ic);
+                }
+            }
+        }
+        if hits_len == 0 {
+            // The body can end up below the floor plane — e.g. a character
+            // whose parts don't collide at foot level (Torso/limbs
+            // CanCollide=false, only the Head solid) drops until the rays
+            // above start inside the floor and miss. Look once from above
+            // the standing plane, reaching as deep below the root as the
+            // ordinary rays do — but only count a collider the body has
+            // actually sunk into, so an overhead slab isn't a floor.
+            let lift = sh.hip + size.y;
+            let o = root + Vec3::Y * lift;
+            let (hit, _) = cast(o, len + lift);
+            if let Some(h) = hit {
+                if sunk_into.contains(&h.2) {
+                    hits[0] = (o, h);
+                    hits_len = 1;
                 }
             }
         }
@@ -7400,6 +7433,62 @@ mod tests {
         let (xf, _, _) = p.humanoid_root(model).unwrap();
         assert!(worst_v < 1.0 && worst_w < 0.5 && lowest_up > 0.99, "standing: |v| up to {worst_v}, |ω| up to {worst_w}, up.y down to {lowest_up}");
         assert!((xf.pos - root_at.pos).length() < 0.2, "stays where it stood: {:?} from {:?}", xf.pos, root_at.pos);
+    }
+
+    /// A character whose root ends up below the floor plane — it dropped
+    /// with nothing colliding at foot level (VD's ToggleRagdoll leaves
+    /// Torso/limbs CanCollide=false, only the Head solid) — still senses the
+    /// floor: the ordinary rays start inside the floor part and miss, so
+    /// find_floor retries once from above the standing plane. Before, it
+    /// returned None, the hip controller lost its target and the Humanoid
+    /// sat in Freefall while unstick and air forces accelerated it.
+    #[test]
+    fn find_floor_recovers_below_the_floor_plane() {
+        let (_, p) = hum_world(vec![]);
+        let sh = HumShape {
+            hip: 2.0,
+            root_size: Vec3::new(2.0, 2.0, 1.0),
+            box_lo: Vec3::ZERO,
+            box_hi: Vec3::ZERO,
+            root_lift: 0.0,
+            mass: 14.0,
+            parts: 7,
+            r6: true,
+        };
+        let own = std::collections::HashSet::<Ref>::new();
+        // The fixture's floor top is y = 0; standing root height is hip + 1.
+        for y in [3.0, 1.0, 0.5, -0.5] {
+            let f = p.find_floor(Vec3::new(60.0, y, 60.0), Quat::IDENTITY, &sh, true, &own);
+            assert!(f.is_some(), "root at {y} found no floor");
+            assert!((f.unwrap().y).abs() < 0.05, "root at {y}: floor y {:?}", f.unwrap().y);
+        }
+    }
+
+    /// A character in open air under an overhead slab must not have the
+    /// slab reported as its floor: the lifted fallback ray only counts a
+    /// collider the ordinary rays started inside (the body sunk into it).
+    #[test]
+    fn find_floor_ignores_overhead_slab_when_airborne() {
+        let (doc, p) = hum_world(vec![
+            part("Slab", Vec3::new(60.0, 12.0, 60.0), true).with_property("Size", Vector3::new(20.0, 2.0, 20.0)),
+        ]);
+        let _ = doc;
+        let sh = HumShape {
+            hip: 2.0,
+            root_size: Vec3::new(2.0, 2.0, 1.0),
+            box_lo: Vec3::ZERO,
+            box_hi: Vec3::ZERO,
+            root_lift: 0.0,
+            mass: 14.0,
+            parts: 7,
+            r6: true,
+        };
+        let own = std::collections::HashSet::<Ref>::new();
+        // Root at y = 10: the ordinary rays (origin ~9.2) start in open air —
+        // the slab (11–13) is above them and the floor (top 0) is beyond
+        // their reach. The lifted ray from y = 14 would hit the slab's top;
+        // it must be rejected.
+        assert!(p.find_floor(Vec3::new(60.0, 10.0, 60.0), Quat::IDENTITY, &sh, true, &own).is_none());
     }
 
     /// A networked client's dead character (play.rs `kill_character`): its parts

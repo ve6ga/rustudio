@@ -741,6 +741,90 @@ impl Game {
         })
     }
 
+    /// The model the client's character writes apply to: rustudio's spawned
+    /// character, or — as in Studio, where any `Player.Character` is the
+    /// client-simulated character — a model a script assigned to
+    /// `Player.Character` (e.g. a game's own LoadCharacter path) that is a
+    /// live Humanoid rig in Workspace.
+    /// A script-assigned `Player.Character` has no `hum_pre` and walks in the
+    /// server's humanoid step (`npc_pre`). In Studio the owning client drives
+    /// it, so the walk reads its Humanoid's MoveDirection (Humanoid:Move, the
+    /// PlayerModule), WalkSpeed, AutoRotate and jump values from the client's
+    /// copy, and a Jump is consumed on the client once handed over. The
+    /// server's Humanoid isn't written (MoveDirection never replicates back to
+    /// its owner). While a script keeps the root on the server
+    /// (SetNetworkOwner(nil)) the client's input is ignored.
+    fn external_character_input(&mut self, model: Ref) {
+        npc::EXT_INPUT.with(|e| *e.borrow_mut() = None);
+        // Studio's client fires CharacterAdded for any model set as its
+        // Player.Character (the PlayerModule's ControlModule binds the
+        // Humanoid it drives there); once per model.
+        thread_local!(static ADDED: std::cell::Cell<Ref> = std::cell::Cell::new(Ref::none()));
+        if ADDED.with(|a| a.replace(model)) != model {
+            let ids = self.play.as_ref().and_then(|s| Some((*s.map.s2c.get(&s.player)?, *s.map.s2c.get(&model)?)));
+            if let Some((cp, cm)) = ids {
+                self.with_side(Side::Client, |rt, _, _| {
+                    rt.fire(cp, "CharacterAdded", vec![rt.inst(cm)]);
+                    rt.dispatch();
+                });
+            } else {
+                ADDED.with(|a| a.set(Ref::none()));
+            }
+        }
+        let Some(humanoid) = self.doc.dom.descendants_of(model).find(|i| i.class == "Humanoid").map(|i| i.referent()) else {
+            return;
+        };
+        let root = self.doc.dom.descendants_of(model).find(|i| i.name == "HumanoidRootPart").map(|i| i.referent());
+        if root.is_some_and(|r| rustudio_engine::runtime::domains::world::part::server_owned_roots(self.doc.id).contains(&r)) {
+            return;
+        }
+        let Some(s) = self.play.as_mut() else { return };
+        let Some(hc) = s.map.s2c.get(&humanoid).copied() else { return };
+        let Some(cd) = s.other_doc.as_mut() else { return };
+        let mut input: HashMap<rbx_dom_weak::Ustr, Variant> = ["MoveDirection", "WalkSpeed", "AutoRotate", "UseJumpPower", "JumpPower", "JumpHeight"]
+            .into_iter()
+            .filter_map(|k| cd.prop(hc, k).map(|v| (ustr(k), v)))
+            .collect();
+        if matches!(cd.prop(hc, "Jump"), Some(Variant::Bool(true))) {
+            if let Some(inst) = cd.dom.get_by_ref_mut(hc) {
+                inst.properties.insert(ustr("Jump"), Variant::Bool(false));
+            }
+            cd.mark_prop(hc, ustr("Jump"));
+            input.insert(ustr("Jump"), Variant::Bool(true));
+        }
+        npc::EXT_INPUT.with(|e| *e.borrow_mut() = Some((humanoid, input)));
+    }
+
+    fn active_character_model(&self) -> Option<Ref> {
+        let s = self.play.as_ref()?;
+        if let Some(c) = s.character.as_ref() {
+            return Some(c.model);
+        }
+        let player = s.player;
+        if player.is_none() {
+            return None;
+        }
+        let m = match self.doc.prop(player, "Character") {
+            Some(Variant::Ref(m)) if !m.is_none() => m,
+            _ => return None,
+        };
+        let ws = self.doc.workspace()?;
+        if !self.doc.is_ancestor(ws, m) {
+            return None;
+        }
+        let mut has_humanoid = false;
+        let mut has_root = false;
+        for i in self.doc.dom.descendants_of(m) {
+            if i.class == "Humanoid" {
+                has_humanoid = true;
+            }
+            if i.name == "HumanoidRootPart" && doc::is_a(&i.class, "BasePart") {
+                has_root = true;
+            }
+        }
+        (has_humanoid && has_root).then_some(m)
+    }
+
     /// Puts the server DataModel in `self.doc` (the client one in `other_doc`).
     pub(super) fn server_front(&mut self) {
         if let Some(s) = self.play.as_mut() {
@@ -4164,6 +4248,10 @@ impl Game {
             let _s = rustudio_core::bench::scope("p2_player_humanoid");
             hum_out = Some(self.hum_pre(dt));
         }
+        match self.active_character_model() {
+            Some(model) if hum_out.is_none() => self.external_character_input(model),
+            _ => npc::EXT_INPUT.with(|e| *e.borrow_mut() = None),
+        }
         {
             let _s = rustudio_core::bench::scope("p2_npc_pre");
             self.npc_pre(dt);
@@ -4174,9 +4262,12 @@ impl Game {
         }
         // The client's writes to its character in Stepped / PreSimulation (a mover's
         // value, AssemblyLinearVelocity) are this frame's (probe T26_presim_*).
-        if hum_out.is_some() {
+        // Runs for an externally-assigned Player.Character too (active_character_model),
+        // even when there is no spawned `Character` to drive `hum_pre`.
+        let cw_model = self.active_character_model();
+        if hum_out.is_some() || cw_model.is_some() {
             let _s = rustudio_core::bench::scope("p2_client_writes");
-            if let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
+            if let Some(model) = cw_model {
                 self.hum_client_writes(model);
             }
         }

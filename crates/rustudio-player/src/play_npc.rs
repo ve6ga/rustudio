@@ -20,6 +20,12 @@ use rustudio_physics::humanoid::{FrameIn, Humanoid, StepIn};
 use rustudio_physics::physics::hum_body::HumCtl;
 use rapier3d::rayon::prelude::*;
 
+thread_local! {
+    /// This frame's client input for a script-assigned Player.Character's
+    /// Humanoid (Game::external_character_input), read by the walk below.
+    pub(super) static EXT_INPUT: std::cell::RefCell<Option<(Ref, HashMap<rbx_dom_weak::Ustr, Variant>)>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Frames between looks for new / gone Humanoids under Workspace.
 const SCAN_EVERY: u32 = 30;
 
@@ -498,10 +504,14 @@ impl Game {
         let mut jump_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
             let h_inst = self.doc.dom.get_by_ref(humanoid);
+            // The owning client's input for a script-assigned Player.Character
+            // (Game::external_character_input).
+            let ext = |name: rbx_dom_weak::Ustr| {
+                EXT_INPUT.with(|e| e.borrow().as_ref().filter(|(h, _)| *h == humanoid).and_then(|(_, m)| m.get(&name).cloned()))
+            };
             let f = |name: rbx_dom_weak::Ustr, d: f32| {
-                let v = h_inst
-                    .and_then(|i| i.properties.get(&name))
-                    .cloned()
+                let v = ext(name)
+                    .or_else(|| h_inst.and_then(|i| i.properties.get(&name).cloned()))
                     .or_else(|| self.doc.prop_key(humanoid, name));
                 match v {
                     Some(Variant::Float32(v)) => v,
@@ -510,9 +520,8 @@ impl Game {
                 }
             };
             let b = |name: rbx_dom_weak::Ustr, d: bool| {
-                let v = h_inst
-                    .and_then(|i| i.properties.get(&name))
-                    .cloned()
+                let v = ext(name)
+                    .or_else(|| h_inst.and_then(|i| i.properties.get(&name).cloned()))
                     .or_else(|| self.doc.prop_key(humanoid, name));
                 match v {
                     Some(Variant::Bool(v)) => v,
@@ -532,9 +541,8 @@ impl Game {
             let sit = b(rustudio_core::ukey!("Sit"), false);
             let platform = b(rustudio_core::ukey!("PlatformStand"), false);
             let jump_prop = b(rustudio_core::ukey!("Jump"), false);
-            let move_dir = match h_inst
-                .and_then(|i| i.properties.get(&rustudio_core::ukey!("MoveDirection")))
-                .cloned()
+            let move_dir = match ext(rustudio_core::ukey!("MoveDirection"))
+                .or_else(|| h_inst.and_then(|i| i.properties.get(&rustudio_core::ukey!("MoveDirection")).cloned()))
                 .or_else(|| self.doc.prop_key(humanoid, rustudio_core::ukey!("MoveDirection")))
             {
                 Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
