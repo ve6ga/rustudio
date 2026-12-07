@@ -746,6 +746,41 @@ impl Game {
     /// client-simulated character — a model a script assigned to
     /// `Player.Character` (e.g. a game's own LoadCharacter path) that is a
     /// live Humanoid rig in Workspace.
+    /// A script-assigned `Player.Character` has no `hum_pre` and walks in the
+    /// server's humanoid step (`npc_pre`). In Studio the owning client drives
+    /// it, so its Humanoid's MoveDirection (Humanoid:Move, the PlayerModule)
+    /// and Jump are taken from the client's copy each frame; a Jump is
+    /// consumed on the client once handed over.
+    fn external_character_input(&mut self, model: Ref) {
+        let Some(humanoid) = self.doc.dom.descendants_of(model).find(|i| i.class == "Humanoid").map(|i| i.referent()) else {
+            return;
+        };
+        let Some(s) = self.play.as_mut() else { return };
+        let Some(hc) = s.map.s2c.get(&humanoid).copied() else { return };
+        let Some(cd) = s.other_doc.as_mut() else { return };
+        // The walk reads WalkSpeed / AutoRotate / jump values too: the owning
+        // client's copy is the one Studio simulates with (a game may set them
+        // only on the client).
+        let owned: Vec<_> = ["MoveDirection", "WalkSpeed", "AutoRotate", "UseJumpPower", "JumpPower", "JumpHeight"]
+            .into_iter()
+            .filter_map(|k| cd.prop(hc, k).map(|v| (ustr(k), v)))
+            .collect();
+        let jump = matches!(cd.prop(hc, "Jump"), Some(Variant::Bool(true)));
+        if jump {
+            if let Some(inst) = cd.dom.get_by_ref_mut(hc) {
+                inst.properties.insert(ustr("Jump"), Variant::Bool(false));
+            }
+            cd.mark_prop(hc, ustr("Jump"));
+        }
+        let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) else { return };
+        for (k, v) in owned {
+            inst.properties.insert(k, v);
+        }
+        if jump {
+            inst.properties.insert(ustr("Jump"), Variant::Bool(true));
+        }
+    }
+
     fn active_character_model(&self) -> Option<Ref> {
         let s = self.play.as_ref()?;
         if let Some(c) = s.character.as_ref() {
@@ -4198,6 +4233,11 @@ impl Game {
         {
             let _s = rustudio_core::bench::scope("p2_player_humanoid");
             hum_out = Some(self.hum_pre(dt));
+        }
+        if hum_out.is_none() {
+            if let Some(model) = self.active_character_model() {
+                self.external_character_input(model);
+            }
         }
         {
             let _s = rustudio_core::bench::scope("p2_npc_pre");
