@@ -20,6 +20,12 @@ use rustudio_physics::humanoid::{FrameIn, Humanoid, StepIn};
 use rustudio_physics::physics::hum_body::HumCtl;
 use rapier3d::rayon::prelude::*;
 
+thread_local! {
+    /// This frame's client input for script-assigned Player.Characters'
+    /// Humanoids (Game::external_character_input), read by the walk below.
+    pub(super) static EXT_INPUT: std::cell::RefCell<rustc_hash::FxHashMap<Ref, HashMap<rbx_dom_weak::Ustr, Variant>>> = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
 /// Frames between looks for new / gone Humanoids under Workspace.
 const SCAN_EVERY: u32 = 30;
 
@@ -633,13 +639,18 @@ impl Game {
         let mut sit_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
             let h_props = self.doc.dom.get_by_ref(humanoid).map(|i| &i.properties);
-            let f = |name: rbx_dom_weak::Ustr, d: f32| match h_props.and_then(|p| p.get(&name)) {
-                Some(Variant::Float32(v)) => *v,
-                Some(Variant::Float64(v)) => *v as f32,
+            // The owning client's input for a script-assigned Player.Character
+            // (Game::external_character_input).
+            let ext = |name: rbx_dom_weak::Ustr| {
+                EXT_INPUT.with(|e| e.borrow().get(&humanoid).and_then(|m| m.get(&name).cloned()))
+            };
+            let f = |name: rbx_dom_weak::Ustr, d: f32| match ext(name).or_else(|| h_props.and_then(|p| p.get(&name)).cloned()) {
+                Some(Variant::Float32(v)) => v,
+                Some(Variant::Float64(v)) => v as f32,
                 _ => d,
             };
-            let b = |name: rbx_dom_weak::Ustr, d: bool| match h_props.and_then(|p| p.get(&name)) {
-                Some(Variant::Bool(v)) => *v,
+            let b = |name: rbx_dom_weak::Ustr, d: bool| match ext(name).or_else(|| h_props.and_then(|p| p.get(&name)).cloned()) {
+                Some(Variant::Bool(v)) => v,
                 _ => d,
             };
             // The Humanoid's values (the server's).
@@ -661,7 +672,9 @@ impl Game {
                 }
                 continue;
             }
-            let move_dir = match h_props.and_then(|p| p.get(&rustudio_core::ukey!("MoveDirection"))) {
+            let move_dir = match ext(rustudio_core::ukey!("MoveDirection"))
+                .or_else(|| h_props.and_then(|p| p.get(&rustudio_core::ukey!("MoveDirection"))).cloned())
+            {
                 Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
                 _ => Vec3::ZERO,
             };
