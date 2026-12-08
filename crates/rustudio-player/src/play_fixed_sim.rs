@@ -136,12 +136,15 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.physics.clear_client_movers();
                 }
+                npc::EXT_INPUT.with(|e| e.borrow_mut().clear());
                 for idx in 0..client_count {
                     self.swap_client(idx);
                     if self.play_has_character()
                         && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
                     {
                         hum_outs.push((idx, self.hum_pre(step)));
+                    } else if let Some(m) = self.active_character_model() {
+                        self.external_character_input(m);
                     }
                 }
             }
@@ -159,17 +162,30 @@ impl Game {
                     self.capture_client_prediction(frame);
                 }
             }
-            if !hum_outs.is_empty() {
+            // Runs for an externally-assigned Player.Character too
+            // (active_character_model), even when there is no spawned `Character`
+            // to drive `hum_pre`.
+            let cw_models: Vec<(usize, Ref)> = {
+                let mut v = Vec::new();
+                for idx in 0..client_count {
+                    self.swap_client(idx);
+                    if let Some(m) = self.active_character_model() {
+                        v.push((idx, m));
+                    }
+                }
+                v
+            };
+            if !cw_models.is_empty() {
                 let _s = rustudio_core::bench::scope("p2_client_writes");
                 if let Some(s) = self.play.as_mut() {
                     s.physics.clear_client_movers();
                 }
-                for &(idx, _) in &hum_outs {
+                for (idx, model) in cw_models {
                     self.swap_client(idx);
-                    if let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
-                        self.hum_client_writes(model);
-                    }
+                    self.hum_client_writes(model);
                 }
+            }
+            if !hum_outs.is_empty() {
                 for &(idx, _) in &hum_outs {
                     self.swap_client(idx);
                     self.hum_sim_root_writes();
