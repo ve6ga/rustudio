@@ -491,14 +491,25 @@ impl StudioSolver {
                 stop_at_penetration: false,
                 compute_impact_geometry_on_penetration: true,
             };
-            let mut best: Option<(f32, Vec3, rp::ColliderHandle, rp::ColliderHandle)> = None;
+            let mut best: Option<(f32, Vec3, Vec3, rp::ColliderHandle, rp::ColliderHandle)> = None;
             let no_collide = &self.contacts.no_collide;
+            let other_delta = |col2: &rp::Collider| -> Vec3 {
+                let Some(h2) = col2.parent() else { return Vec3::ZERO };
+                let sl2 = self.bodies.slot(h2);
+                if sl2 == NONE || (self.bodies.flags[sl2 as usize] & flag::DIRTY) == 0 {
+                    return Vec3::ZERO;
+                }
+                let Some(rb2) = world.bodies.get(h2) else { return Vec3::ZERO };
+                self.bodies.pos[sl2 as usize] - super::body::v(rb2.position().translation)
+            };
             for &ch in colliders {
                 let Some(col) = world.colliders.get(ch) else { continue };
                 if col.is_sensor() {
                     continue;
                 }
                 let ci = ch.into_raw_parts().0;
+                let moving_best: std::cell::Cell<Option<(f32, Vec3, Vec3, rp::ColliderHandle)>> =
+                    std::cell::Cell::new(None);
                 let pred = |h: rp::ColliderHandle, col2: &rp::Collider| {
                     let hi = h.into_raw_parts().0;
                     if no_collide.contains(&(ci.min(hi), ci.max(hi))) {
@@ -517,9 +528,39 @@ impl StudioSolver {
                         rigid_body1: Some(rb_h),
                         rigid_body2: col2.parent(),
                     };
-                    hooks
+                    if !hooks
                         .filter_contact_pair(&ctx)
                         .is_some_and(|f| f.contains(rp::SolverFlags::COMPUTE_RIGID_IMPULSES))
+                    {
+                        return false;
+                    }
+                    // Moving target bodies haven't been scattered into `world.colliders` yet:
+                    // sweep against their relative displacement `delta - d2` so co-moving bodies
+                    // (e.g. articulated ragdoll limbs launched together) never false-hit each
+                    // other's pre-step pose or shadow a real static obstacle behind them.
+                    let d2 = other_delta(col2);
+                    if d2 != Vec3::ZERO {
+                        let rel = delta - d2;
+                        if rel.length_squared() > thresh * thresh {
+                            if let Ok(Some(hit)) = rapier3d::parry::query::cast_shapes(
+                                col2.position(),
+                                super::body::rv(d2),
+                                col2.shape(),
+                                col.position(),
+                                super::body::rv(delta),
+                                col.shape(),
+                                opts,
+                            ) {
+                                let normal = super::body::v(col2.position().rotation * hit.normal1);
+                                let cur_toi = moving_best.get().map_or(1.0, |b| b.0);
+                                if normal.dot(rel) < -1e-4 && hit.time_of_impact < cur_toi {
+                                    moving_best.set(Some((hit.time_of_impact, normal, rel, h)));
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    true
                 };
                 let filter = rp::QueryFilter::default()
                     .exclude_rigid_body(rb_h)
@@ -530,12 +571,17 @@ impl StudioSolver {
                 if let Some((hit_h, hit)) = qp.cast_shape(col.position(), super::body::rv(delta), col.shape(), opts) {
                     let normal = super::body::v(hit.normal1);
                     if normal.dot(delta) < -1e-4 && hit.time_of_impact < best.map_or(1.0, |b| b.0) {
-                        best = Some((hit.time_of_impact, normal, ch, hit_h));
+                        best = Some((hit.time_of_impact, normal, delta, ch, hit_h));
+                    }
+                }
+                if let Some((toi, normal, rel, hit_h)) = moving_best.get() {
+                    if toi < best.map_or(1.0, |b| b.0) {
+                        best = Some((toi, normal, rel, ch, hit_h));
                     }
                 }
             }
 
-            let Some((toi, raw_n, hit_self, hit_other)) = best else { continue };
+            let Some((toi, raw_n, hit_rel_delta, hit_self, hit_other)) = best else { continue };
             let n = raw_n.normalize_or_zero();
             if n == Vec3::ZERO {
                 continue;
@@ -543,7 +589,7 @@ impl StudioSolver {
             let safe_toi = (toi - 1e-3).max(0.0);
             // Project out only the normal penetration past the impact plane so grazing
             // slides preserve tangential motion, while head-on wall impacts clamp fully.
-            let remaining = delta * (1.0 - safe_toi);
+            let remaining = hit_rel_delta * (1.0 - safe_toi);
             let pen_n = remaining.dot(n);
             if pen_n < 0.0 {
                 let shift = -n * pen_n;

@@ -322,6 +322,8 @@ pub fn run() -> eframe::Result<()> {
     let mut headless = false;
     let mut no_render = false;
     let mut device_scale: Option<f32> = None;
+    let mut record_video = None;
+    let mut video_fps = 30u32;
     let mut show_core_ui: Option<bool> = None;
     let mut multi_clients: Option<usize> = None;
     let mut args = argv.iter().skip(1).cloned();
@@ -514,6 +516,18 @@ pub fn run() -> eframe::Result<()> {
                     }
                 }
             }
+            "--jitter-ms" | "--packet-loss" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<f64>() {
+                    Ok(n) if n.is_finite() && n >= 0.0 && (a != "--packet-loss" || n <= 100.0) => {
+                        if a == "--jitter-ms" { rustudio_core::rustudio_settings::set_jitter_ms(n); }
+                        else { rustudio_core::rustudio_settings::set_packet_loss(n); }
+                    }
+                    _ => { eprintln!("{a}: invalid value {v:?}"); std::process::exit(2); }
+                }
+            }
+            "--record-video" => record_video = Some(PathBuf::from(args.next().unwrap_or_else(|| { eprintln!("--record-video requires a path"); std::process::exit(2) }))),
+            "--video-fps" => { video_fps = args.next().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0).unwrap_or_else(|| { eprintln!("--video-fps requires a positive integer"); std::process::exit(2) }); }
             "--result" => result = args.next().map(PathBuf::from),
             "--demo" => demo = true,
             "--headless" => headless = true,
@@ -547,6 +561,10 @@ pub fn run() -> eframe::Result<()> {
             }
             _ => open = Some(PathBuf::from(a)),
         }
+    }
+    if record_video.is_some() && (!headless || no_render) {
+        eprintln!("--record-video requires --headless with rendering enabled");
+        std::process::exit(2);
     }
     if device_scale.is_some() && !headless { invalid("--device-scale: only with --headless or --no-render (a window takes its display's scale)"); }
     if invite.is_some() && network_addr.is_none() { invalid("--play-invite requires --play-host or --play-connect"); }
@@ -654,6 +672,7 @@ pub fn run() -> eframe::Result<()> {
                 render: !no_render,
                 paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
                 scale: device_scale.unwrap_or(1.0),
+                video: record_video.map(|path| (path, video_fps)),
             },
             move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
             PlayerApp::frame,

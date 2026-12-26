@@ -790,9 +790,15 @@ impl Physics {
         }
         let _descs = rustudio_core::bench::scope("sj_descs");
         let mut cache = if full { None } else { self.sj_cache.take() };
+        let reposed = std::mem::take(&mut self.reposed_parts);
         let dirty: Vec<usize> = match (&mut cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
                 let mut d: Vec<usize> = c.volatile.clone();
+                for r in reposed {
+                    if let Some(v) = c.deps.get(&r) {
+                        d.extend(v.iter().map(|&i| i as usize));
+                    }
+                }
                 for m in ms {
                     let r = match m {
                         doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => *r,
@@ -1970,6 +1976,68 @@ mod tests {
             }
             check(&mut doc, endpoint == ext);
         }
+    }
+
+    /// A weld edit moves a part inside its body without touching the constraint on it:
+    /// the kept description follows in the same frame.
+    #[test]
+    fn a_reposed_part_refreshes_the_constraints_on_it() {
+        fn refresh(p: &mut Physics, doc: &mut Document) {
+            p.sync(doc);
+            let marks = p.journal.take_joints(doc);
+            p.joint_reads.forget(&marks);
+            p.apply_joints(doc);
+            p.studio_constraints(doc, marks);
+        }
+        let cf = |x| CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation);
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let root = doc.dom.insert(ws, part("Root", Vec3::Y * 50.0, false).with_property("RootPriority", 10i32));
+        let hand = doc.dom.insert(ws, part("Hand", Vec3::new(2.0, 50.0, 0.0), false));
+        let other = doc.dom.insert(ws, part("Other", Vec3::new(4.0, 50.0, 0.0), false));
+        let weld = doc.dom.insert(root, InstanceBuilder::new("Weld")
+            .with_property("Part0", root)
+            .with_property("Part1", hand)
+            .with_property("C0", cf(2.0)));
+        let a = doc.dom.insert(hand, InstanceBuilder::new("Attachment"));
+        let b = doc.dom.insert(other, InstanceBuilder::new("Attachment"));
+        let ball = doc.dom.insert(hand, InstanceBuilder::new("BallSocketConstraint")
+            .with_property("Attachment0", a)
+            .with_property("Attachment1", b));
+        let mut p = Physics::new(&mut doc);
+        refresh(&mut p, &mut doc);
+        let at = |p: &Physics| {
+            let cache = p.sj_cache.as_ref().unwrap();
+            let i = cache.refs.iter().position(|&r| r == ball).unwrap();
+            cache.descs[i].as_ref().unwrap().a.pos.x
+        };
+        assert_eq!(at(&p), 2.0);
+        doc.set_prop_live(weld, "C0".into(), cf(5.0).into());
+        refresh(&mut p, &mut doc);
+        assert_eq!(at(&p), 5.0);
+        assert!(p.reposed_parts.is_empty());
+    }
+
+    /// The old solver keeps no descriptions: nothing piles up there for them.
+    #[test]
+    fn reposed_parts_are_not_kept_without_the_studio_solver() {
+        let cf = |x| CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation);
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let root = doc.dom.insert(ws, part("Root", Vec3::Y * 50.0, false).with_property("RootPriority", 10i32));
+        let hand = doc.dom.insert(ws, part("Hand", Vec3::new(2.0, 50.0, 0.0), false));
+        let weld = doc.dom.insert(root, InstanceBuilder::new("Weld")
+            .with_property("Part0", root)
+            .with_property("Part1", hand)
+            .with_property("C0", cf(2.0)));
+        let mut p = Physics::new(&mut doc);
+        p.studio = None;
+        for i in 0..5 {
+            doc.set_prop_live(weld, "C0".into(), cf(3.0 + i as f32).into());
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        assert!(p.reposed_parts.is_empty());
     }
 
     #[test]

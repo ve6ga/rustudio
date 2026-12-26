@@ -434,6 +434,7 @@ impl BodySet {
         };
         let input = MassInput { local: mp, studio: studio_mass, dynamic, rotation_locked };
         let mass_changed = self.mass_inputs[s] != Some(input);
+        let com_changed = mass_changed && self.local_com[s] != v(mp.local_com);
         if mass_changed {
             self.mass_inputs[s] = Some(input);
             self.local_com[s] = v(mp.local_com);
@@ -451,8 +452,17 @@ impl BodySet {
         }
         let mat = match studio {
             Some(sp) => {
-                self.com[s] = sp.x;
-                m3::to_glam(&sp.r)
+                let r = m3::to_glam(&sp.r);
+                if com_changed {
+                    let com = pos + r * self.local_com[s];
+                    self.com[s] = com;
+                    if let Some(persisted) = p.pose.as_mut() {
+                        persisted.x = com;
+                    }
+                } else {
+                    self.com[s] = sp.x;
+                }
+                r
             }
             None => {
                 self.com[s] = pos + rot * self.local_com[s];

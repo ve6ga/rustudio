@@ -2399,7 +2399,10 @@ impl Game {
         for (h, state) in reqs.change_state {
             if let Some(idx) = target_client_for(h, self) {
                 self.swap_client(idx);
-                if !(side == Side::Client && self.character_server_owned()) {
+                // (not `character_server_owned`: a client's own Humanoid takes its
+                // states while SetNetworkOwner(nil) holds the root, so a ragdoll the
+                // server owns can still be ended by its client)
+                if !(side == Side::Client && server_authority) {
                     if let Some(s) = self.play.as_mut() {
                         s.game.forced_state = Some(state);
                     }
@@ -2432,7 +2435,7 @@ impl Game {
         for (h, state, on) in reqs.state_enabled {
             if let Some(idx) = target_client_for(h, self) {
                 self.swap_client(idx);
-                if !(side == Side::Client && self.character_server_owned()) {
+                if !(side == Side::Client && server_authority) {
                     if let Some(s) = self.play.as_mut() {
                         if on {
                             s.game.states_off.remove(&state);

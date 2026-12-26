@@ -1811,6 +1811,9 @@ pub struct Physics {
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
     /// each was read from (physics_joints.rs `studio_constraints`).
     pub(super) sj_cache: Option<joints::SjCache>,
+    /// Parts whose local pose inside a dynamic assembly changed via `repose_assembly_with`
+    /// since the last `studio_constraints` sync.
+    pub(super) reposed_parts: Vec<Ref>,
     /// Constraints' own properties as the per-frame scans read them (physics_joints.rs).
     joint_reads: joints::JointReads,
     /// How far a fixed collider may lag its part's CFrame (studs, rotation):
@@ -2320,6 +2323,7 @@ impl Physics {
             dyn_version: 0,
             loose_motion: 0,
             sj_cache: None,
+            reposed_parts: Vec::new(),
             joint_reads: Default::default(),
             follower_eps: (1e-5, 1e-9),
             fresh: None,
@@ -2683,6 +2687,7 @@ impl Physics {
             dyn_version: 0,
             loose_motion: 0,
             sj_cache: None,
+            reposed_parts: Vec::new(),
             joint_reads: Default::default(),
             follower_eps: (1e-5, 1e-9),
             fresh: None,
@@ -2855,6 +2860,7 @@ impl Physics {
             **solver = fresh;
         }
         self.sj_cache = None;
+        self.reposed_parts.clear();
         self.joint_reads.clear();
         self.link.new_world();
         self.touch_pending.clear();
@@ -4034,6 +4040,8 @@ impl Physics {
                 self.repose_assembly(doc, asm_id, &joint_moved);
             }
         }
+        let synth = self.hums.articulated.values().any(|a| a.ragdoll_synth);
+        let moved_set: Option<HashSet<Ref>> = synth.then(|| moved.iter().copied().collect());
         for r in moved {
             self.server_moved.insert(r);
             if seeds.contains(&r) {
@@ -4050,7 +4058,7 @@ impl Physics {
                 }
             }
             let Some(xf) = xform_of(doc, r) else { continue };
-            self.teleport(r, &xf);
+            self.teleport_with_skip(r, &xf, moved_set.as_ref());
         }
         self.sync_terrain_colliders();
     }
@@ -4146,6 +4154,11 @@ impl Physics {
             }
             if let Some(c) = self.world.colliders.get_mut(col) {
                 c.set_position_wrt_parent(nl * shape_offset);
+            }
+            // (no cache: the next `studio_constraints` reads everything, and with
+            // RUSTUDIO_SOLVER=rapier it never runs to drain this)
+            if self.sj_cache.is_some() {
+                self.reposed_parts.push(r);
             }
             changed_any = true;
         }
@@ -5800,8 +5813,29 @@ impl Physics {
         }
     }
 
+    /// For a `ragdoll_synth` articulated humanoid, DOM `Motor6D`s are still enabled so Luau
+    /// treats every part in `art.parts` as one assembly rooted at `art.root`. Return all unique
+    /// bodies of that rig so assembly-level velocity/spin writes affect the synthetic limb bodies.
+    fn ragdoll_synth_bodies(&self, r: Ref) -> Option<Vec<rp::RigidBodyHandle>> {
+        let art = self.hums.articulated.values().find(|a| a.ragdoll_synth && a.parts.contains(&r))?;
+        let mut seen: HashSet<rp::RigidBodyHandle> = HashSet::default();
+        let mut out = Vec::new();
+        for &p in &art.parts {
+            if let Some(bh) = self.body_of(p) {
+                if seen.insert(bh) {
+                    out.push(bh);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// A script set a part's CFrame: move its collider, or its whole assembly.
     fn teleport(&mut self, r: Ref, xf: &Xform) {
+        self.teleport_with_skip(r, xf, None);
+    }
+
+    fn teleport_with_skip(&mut self, r: Ref, xf: &Xform, already_moved: Option<&HashSet<Ref>>) {
         let Some(pb) = self.parts.get(&r) else { return };
         let target = pose(xf);
         match pb.asm.and_then(|id| self.asms.get(&id)) {
@@ -5844,7 +5878,8 @@ impl Physics {
                 let body = a.body;
                 let asm_id = pb.asm;
                 if let Some(b) = self.world.bodies.get(body) {
-                    let cur = xform(b.position());
+                    let cur_pose = *b.position();
+                    let cur = xform(&cur_pose);
                     let want = xform(&body_pose);
                     if (cur.pos - want.pos).length() > 1e-4 || !cur.rot.abs_diff_eq(want.rot, 1e-4)
                     {
@@ -5853,6 +5888,53 @@ impl Physics {
                         self.loose_motion += 1;
                         if let Some(a) = asm_id.and_then(|id| self.asms.get_mut(&id)) {
                             a.last_published = None;
+                        }
+                        // When teleporting the root of a `ragdoll_synth` character (whose DOM
+                        // Motor6Ds are still enabled), shift its synthetic limb bodies by the
+                        // same rigid delta unless they already have explicit CFrame edits.
+                        let synth_followers: Vec<(rp::RigidBodyHandle, Option<u32>)> = self
+                            .hums
+                            .articulated
+                            .values()
+                            .find(|art| art.ragdoll_synth && self.body_of(art.root) == Some(body))
+                            .map(|art| {
+                                let mut skip_bodies: HashSet<rp::RigidBodyHandle> = HashSet::default();
+                                skip_bodies.insert(body);
+                                if let Some(m) = already_moved {
+                                    for &p in &art.parts {
+                                        if m.contains(&p) {
+                                            if let Some(bh) = self.body_of(p) {
+                                                skip_bodies.insert(bh);
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut out = Vec::new();
+                                for &p in &art.parts {
+                                    if let Some(pb2) = self.parts.get(&p) {
+                                        if let Some(id2) = pb2.asm {
+                                            if let Some(a2) = self.asms.get(&id2) {
+                                                if skip_bodies.insert(a2.body) {
+                                                    out.push((a2.body, Some(id2)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                out
+                            })
+                            .unwrap_or_default();
+                        if !synth_followers.is_empty() {
+                            let delta = body_pose * cur_pose.inverse();
+                            for (bh, aid) in synth_followers {
+                                if let Some(b2) = self.world.bodies.get_mut(bh).filter(|b| b.is_dynamic()) {
+                                    let to = delta * *b2.position();
+                                    b2.set_position(to, true);
+                                    if let Some(a2) = aid.and_then(|id| self.asms.get_mut(&id)) {
+                                        a2.last_published = None;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -6176,6 +6258,24 @@ impl Physics {
             self.pending_vel.insert(r, (v, 30));
             return;
         }
+        if let Some(bodies) = self.ragdoll_synth_bodies(r) {
+            let mut applied = false;
+            for body in bodies {
+                if let Some(b) = self.world.bodies.get_mut(body) {
+                    if b.is_dynamic() {
+                        let launch = v != Vec3::ZERO && gv(b.linvel()) == Vec3::ZERO;
+                        b.set_linvel(rv(v), true);
+                        if launch {
+                            self.reset_motion_history(body);
+                        }
+                        applied = true;
+                    }
+                }
+            }
+            if applied {
+                return;
+            }
+        }
         if let Some(body) = self.body_of(r) {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 if b.is_dynamic() {
@@ -6341,6 +6441,21 @@ impl Physics {
         if !w.is_finite() {
             return;
         }
+        if let Some(bodies) = self.ragdoll_synth_bodies(r) {
+            for body in bodies {
+                if let Some(b) = self.world.bodies.get_mut(body) {
+                    if b.is_dynamic() {
+                        let old = gv(b.angvel());
+                        let nw = if add { old + w } else { w };
+                        b.set_angvel(rv(nw), true);
+                        if old == Vec3::ZERO && nw != Vec3::ZERO {
+                            self.reset_motion_history(body);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let Some(body) = self.body_of(r) else { return };
         if let Some(b) = self.world.bodies.get_mut(body) {
             if b.is_dynamic() {
@@ -6443,6 +6558,16 @@ impl Physics {
 
     /// Sets the angular velocity of the body a part rides on.
     pub fn set_angular_velocity(&mut self, r: Ref, w: Vec3) {
+        if let Some(bodies) = self.ragdoll_synth_bodies(r) {
+            for body in bodies {
+                if let Some(b) = self.world.bodies.get_mut(body) {
+                    if b.is_dynamic() {
+                        b.set_angvel(rv(w), true);
+                    }
+                }
+            }
+            return;
+        }
         if let Some(body) = self.body_of(r) {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 if b.is_dynamic() {
@@ -13274,6 +13399,165 @@ mod tests {
         // Gentle downward approach (< 1 stud/s) must not bounce upward elastically.
         let v = phys.velocities().get(&slider).copied().unwrap_or(Vec3::ZERO);
         assert!(v.y < 0.25, "sub-threshold grazing contact should not bounce upward: v={v:?}");
+    }
+
+    /// Two parts of one ragdoll launched together keep their spacing: the one behind
+    /// used to be stopped at where the one ahead was before the step.
+    #[test]
+    fn ccd_ignores_the_old_pose_of_a_part_moving_along() {
+        for v in [Vec3::new(0.0, 120.0, 0.0), Vec3::new(0.0, -120.0, 0.0)] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+            let low = doc.dom.insert(ws, part("Low", Vec3::new(0.0, 500.0, 0.0), false));
+            let high = doc.dom.insert(ws, part("High", Vec3::new(0.0, 502.05, 0.0), false));
+            doc.mark_all();
+            let mut p = Physics::new(&mut doc);
+            p.set_velocity(low, v);
+            p.set_velocity(high, v);
+            for _ in 0..12 {
+                p.sync(&mut doc);
+                p.step(&mut doc, 1.0 / 60.0);
+            }
+            let (l, h) = (xform_of(&doc, low).unwrap().pos, xform_of(&doc, high).unwrap().pos);
+            assert!((h.y - l.y - 2.05).abs() < 0.01, "{v:?}: spacing {}", h.y - l.y);
+            assert!((l.y - 500.0 - v.y * 12.0 / 60.0).abs() < 0.05, "{v:?}: travelled {}", l.y - 500.0);
+        }
+    }
+
+    /// Moving targets are still swept: a fast part doesn't pass through a slower one, and
+    /// a part moving along ahead of it doesn't hide a wall.
+    #[test]
+    fn ccd_still_stops_at_moving_parts_and_the_wall_behind_them() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+        let small = |name: &str, x: f32| part(name, Vec3::new(x, 500.0, 0.0), false).with_property("Size", Vector3::new(0.5, 0.5, 0.5));
+        let bullet = doc.dom.insert(ws, small("Bullet", 0.0));
+        let plate = doc.dom.insert(
+            ws,
+            part("Plate", Vec3::new(6.0, 500.0, 0.0), false).with_property("Size", Vector3::new(0.2, 20.0, 20.0)),
+        );
+        doc.mark_all();
+        let mut p = Physics::new(&mut doc);
+        p.set_velocity(bullet, Vec3::new(600.0, 0.0, 0.0));
+        p.set_velocity(plate, Vec3::new(60.0, 0.0, 0.0));
+        for i in 0..10 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+            let (b, t) = (xform_of(&doc, bullet).unwrap().pos.x, xform_of(&doc, plate).unwrap().pos.x);
+            assert!(b < t, "step {i}: bullet {b} passed the plate {t}");
+        }
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+        let parts = [("Back", 0.0), ("Front", 0.6)].map(|(name, x)| doc.dom.insert(ws, small(name, x)));
+        doc.dom.insert(
+            ws,
+            part("Wall", Vec3::new(10.0, 500.0, 0.0), true).with_property("Size", Vector3::new(0.2, 20.0, 20.0)),
+        );
+        doc.mark_all();
+        let mut p = Physics::new(&mut doc);
+        for r in parts {
+            p.set_velocity(r, Vec3::new(600.0, 0.0, 0.0));
+        }
+        for i in 0..10 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+            for r in parts {
+                let x = xform_of(&doc, r).unwrap().pos.x;
+                assert!(x < 10.0, "step {i}: a part went through the wall: {x}");
+            }
+        }
+    }
+
+    /// A joint edit that moves the assembly's centre of mass leaves its root where it is,
+    /// after the solver has kept a pose for the body too.
+    #[test]
+    fn joint_edit_moving_the_centre_of_mass_leaves_the_root_in_place() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+        let at = |x: f32| Xform { pos: Vec3::new(x, 0.0, 0.0), rot: Mat3::IDENTITY }.to_cframe();
+        let root = doc.dom.insert(
+            ws,
+            part("Root", Vec3::new(0.0, 500.0, 0.0), false).with_property("RootPriority", 10i32),
+        );
+        let arm = doc.dom.insert(ws, part("Arm", Vec3::new(3.0, 500.0, 0.0), false));
+        let weld = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Weld")
+                .with_property("Part0", root)
+                .with_property("Part1", arm)
+                .with_property("C0", at(3.0)),
+        );
+        let mut p = Physics::new(&mut doc);
+        assert_eq!(p.counts().0, 1, "one dynamic assembly");
+        p.set_velocity(root, Vec3::new(0.0, 0.0, 6.0));
+        for _ in 0..5 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let before = xform_of(&doc, root).unwrap().pos;
+        doc.set_prop_live(weld, ustr("C0"), Variant::CFrame(at(9.0)));
+        for _ in 0..3 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let (r, a) = (xform_of(&doc, root).unwrap().pos, xform_of(&doc, arm).unwrap().pos);
+        assert!((r.x - before.x).abs() < 0.05, "root shifted with the centre of mass: {before:?} -> {r:?}");
+        assert!((a.x - r.x - 9.0).abs() < 0.05, "arm at its new offset: {}", a.x - r.x);
+    }
+
+    /// A ragdoll whose Motor6Ds are loosened only in physics is one assembly to scripts:
+    /// velocity, spin and a root CFrame written on it reach every limb.
+    #[test]
+    fn synthetic_ragdoll_takes_assembly_writes_on_every_limb() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = doc.dom.insert(model, part("HumanoidRootPart", Vec3::new(0.0, 500.0, 0.0), false));
+        let torso = doc.dom.insert(model, part("Torso", Vec3::new(0.0, 500.0, 0.0), false));
+        let arm = doc.dom.insert(model, part("Arm", Vec3::new(3.0, 500.0, 0.0), false));
+        let leg = doc.dom.insert(model, part("Leg", Vec3::new(0.0, 497.0, 0.0), false));
+        for (p0, p1, c0) in [(root, torso, Vec3::ZERO), (torso, arm, Vec3::X * 3.0), (torso, leg, Vec3::Y * -3.0)] {
+            doc.dom.insert(
+                p0,
+                InstanceBuilder::new("Motor6D")
+                    .with_property("Part0", p0)
+                    .with_property("Part1", p1)
+                    .with_property("C0", Xform { pos: c0, rot: Mat3::IDENTITY }.to_cframe()),
+            );
+        }
+        let mut p = Physics::new(&mut doc);
+        p.set_humanoid_articulated(&mut doc, model, root, true, true);
+        assert_eq!(p.counts().0, 3, "the root and torso, and each limb");
+        let limbs = [torso, arm, leg];
+
+        let v = Vec3::new(4.0, 50.0, -3.0);
+        p.set_velocity(root, v);
+        for r in limbs {
+            assert_eq!(p.velocities().get(&r).copied(), Some(v));
+        }
+        let spin = |p: &Physics, r: Ref| gv(p.world.bodies.get(p.body_of(r).unwrap()).unwrap().angvel());
+        p.set_angular_velocity(root, Vec3::Y * 2.0);
+        for r in limbs {
+            assert_eq!(spin(&p, r), Vec3::Y * 2.0);
+        }
+
+        // A root write carries the limbs with it; one placed by the same script stays put.
+        p.set_velocity(root, Vec3::ZERO);
+        p.set_angular_velocity(root, Vec3::ZERO);
+        let moved = |x: f32, y: f32| Variant::CFrame(Xform { pos: Vec3::new(x, y, 0.0), rot: Mat3::IDENTITY }.to_cframe());
+        doc.set_prop_live(root, ustr("CFrame"), moved(40.0, 510.0));
+        doc.set_prop_live(leg, ustr("CFrame"), moved(40.0, 506.0));
+        p.sync(&mut doc);
+        let at = |p: &Physics, r: Ref| p.live_part_xform(r).unwrap().pos;
+        assert!((at(&p, torso) - Vec3::new(40.0, 510.0, 0.0)).length() < 1e-3, "torso {:?}", at(&p, torso));
+        assert!((at(&p, arm) - Vec3::new(43.0, 510.0, 0.0)).length() < 1e-3, "arm {:?}", at(&p, arm));
+        assert!((at(&p, leg) - Vec3::new(40.0, 506.0, 0.0)).length() < 1e-3, "leg {:?}", at(&p, leg));
     }
 
     #[test]
