@@ -4653,6 +4653,62 @@ mod script_moves_player_character_tests {
         );
     }
 
+    /// While a server script holds the root (`SetNetworkOwner(nil)`), the client's own
+    /// `ChangeState` and `SetStateEnabled` still apply: a ragdoll the server put in
+    /// `Physics` is ended by its client.
+    #[test]
+    fn server_owned_player_takes_its_clients_humanoid_states() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game.Players:GetPlayers()[1].Character
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                ch.HumanoidRootPart:SetNetworkOwner(nil)
+                hum:ChangeState(Enum.HumanoidStateType.Physics)
+                _G.hum = hum
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 20);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                assert(_G.hum:GetState() == Enum.HumanoidStateType.Physics, "ragdolled: " .. tostring(_G.hum:GetState()))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+                hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 90);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local state = _G.hum:GetState()
+                assert(state == Enum.HumanoidStateType.Running, "stood up again: " .. tostring(state))
+                _G.y = _G.hum.RootPart.Position.Y
+                _G.hum.Jump = true
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 10);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local rise = _G.hum.RootPart.Position.Y - _G.y
+                assert(rise < 0.5, "jumped with Jumping off: " .. rise)
+            "#),
+            None
+        );
+        game.stop_play(&mut ());
+    }
+
     /// When a server script takes ownership of a player's character via
     /// `HumanoidRootPart:SetNetworkOwner(nil)`, client CFrame writes (e.g. a
     /// custom client interpolator such as Chrono), client `Anchored = true`,
